@@ -25,13 +25,41 @@ Sign up in two different browser profiles (or one normal window and one private 
 | `npm ci && npm run build && npm start` | Production server on one port (default 3001) |
 | `npm run typecheck` | Typecheck the server and the client |
 
-The SQLite file is created at `data/chatnest.sqlite`. Override the directory with `DATA_DIR`.
+### Database
+
+Without `DATABASE_URL`, ChatNest stores everything in SQLite at `$DATA_DIR/chatnest.sqlite` (default `data/chatnest.sqlite`). That file holds users, password hashes, sessions, public keys, conversations, members, ciphertext, wrapped keys, and receipts. CSRF tokens are not stored. They are a double-submit cookie (`cn_csrf` plus the `X-CSRF-Token` header).
+
+Set `DATABASE_URL` to use Postgres for all of that persisted data. The schema is created on startup with idempotent `CREATE TABLE IF NOT EXISTS` statements. Leave `DATABASE_URL` unset for local development and the default `npm test` run; those keep using SQLite. When `DATABASE_URL` is set, the server and `npm test` use that database instead, and `DATA_DIR` is not used for storage. The flow test erases Postgres rows only when the database name contains `test`.
+
+On Neon, use the **pooled** connection string (the host contains `-pooler`). Remote connections use TLS and verify the server certificate (`rejectUnauthorized`). A `localhost` or `127.0.0.1` URL stays unencrypted so a Postgres on the same machine works without certificates. Any `sslmode` parameter on the URL is replaced by that rule.
+
+```bash
+DATABASE_URL='postgresql://USER:PASSWORD@ep-example-pooler.region.aws.neon.tech/neondb?sslmode=require' \
+NODE_ENV=production \
+TRUST_PROXY=1 \
+PUBLIC_ORIGIN=https://chat.example.com \
+npm start
+```
+
+Session ids stay random 256-bit tokens. The server still stores only ciphertext, never message plaintext.
 
 ### Docker
+
+SQLite, with a volume so the file survives container restarts:
 
 ```bash
 docker build -t chatnest .
 docker run --rm -p 3001:3001 -v chatnest-data:/data chatnest
+```
+
+Postgres, for a host whose disk does not keep local files:
+
+```bash
+docker run --rm -p 3001:3001 \
+  -e DATABASE_URL='postgresql://USER:PASSWORD@ep-example-pooler.region.aws.neon.tech/neondb?sslmode=require' \
+  -e TRUST_PROXY=1 \
+  -e PUBLIC_ORIGIN=https://chat.example.com \
+  chatnest
 ```
 
 Then open [http://127.0.0.1:3001](http://127.0.0.1:3001).
@@ -69,13 +97,16 @@ Required and common variables:
 | `NODE_ENV` | `production` so Helmet's Content-Security-Policy is on and the built `dist/` app is served |
 | `PORT` | Listen port. Default `3001`. The UI, API, and Socket.IO share it |
 | `HOST` | Default `0.0.0.0` |
-| `DATA_DIR` | Directory for `chatnest.sqlite`. Default `./data` |
+| `DATABASE_URL` | Postgres connection string for all persisted data. On Neon, use the pooled host (`-pooler`). Remote hosts require TLS with certificate verification. Unset keeps SQLite |
+| `DATA_DIR` | Directory for `chatnest.sqlite` when `DATABASE_URL` is unset. Default `./data` |
 | `TRUST_PROXY` | `1` behind a proxy. Secure cookies follow `X-Forwarded-Proto`, and `X-Forwarded-Host` is accepted when `PUBLIC_ORIGIN` is unset |
 | `PUBLIC_ORIGIN` | Public origin, for example `https://chat.example.com`. Required when the proxy rewrites `Host` to an internal address. Socket.IO rejects every other `Origin` |
 | `COOKIE_SECURE` | Unset: Secure when the request is HTTPS. `1` forces it. `0` keeps cookies usable on plain HTTP |
 | `BCRYPT_ROUNDS` | Default `12` |
 
-There is no session secret and no JWT signing key. Session ids are random 256-bit tokens stored in SQLite. Protect that database file: it holds password hashes, the social graph, session tokens, and ciphertext.
+There is no session secret and no JWT signing key. Session ids are random 256-bit tokens stored in Postgres or SQLite. Protect that database: it holds password hashes, the social graph, session tokens, and ciphertext.
+
+Render's free web service disk is ephemeral, so a restart drops a SQLite file. Set `DATABASE_URL` there. `.github/workflows/keepalive.yml` requests `https://chatnest-61w2.onrender.com/api/health` every five minutes so the free service is less likely to sleep.
 
 Rate limits default to 8 login attempts per username and 40 per IP each 15 minutes, and 12 messages per 10 seconds. Override them with `AUTH_RATE_USER_MAX`, `AUTH_RATE_IP_MAX`, `AUTH_RATE_WINDOW_MS`, `MSG_RATE_MAX`, and `MSG_RATE_WINDOW_MS`. The full list is in `.env.example`.
 
@@ -101,11 +132,12 @@ Browser A                         Browser B
         v                                 |
    Express + Socket.IO  ---- relay ----- +
         |
-   SQLite (users, sessions, chats, ciphertext, wrapped keys, receipts)
+   Postgres when DATABASE_URL is set, otherwise SQLite
+   (users, sessions, chats, ciphertext, wrapped keys, receipts)
 ```
 
 - `shared/crypto.ts` is the protocol used by the browser and the tests.
-- `server/` is Express, Socket.IO, and `better-sqlite3`. It checks membership, size, and shape. It does not decrypt.
+- `server/` is Express, Socket.IO, and the database (`pg` when `DATABASE_URL` is set, otherwise `better-sqlite3`). It checks membership, size, and shape. It does not decrypt.
 - `client/` is React and Vite. The dev server proxies `/api` and `/socket.io` to the API so the app is one origin.
 
 HTTP is used for accounts, the chat list, and history. The socket is used for live messages, typing, presence, and read receipts. State-changing HTTP requests need a double-submit CSRF token (`cn_csrf` cookie plus `X-CSRF-Token`). Socket handshakes must come from the same host as the page and must present the session cookie.
@@ -148,7 +180,7 @@ This is not Signal. Be honest about that if you deploy it.
 
 ## Tests
 
-`npm test` checks key agreement, tampering, binding, group wrap (including the sender decrypting their own message), swapped envelopes, safety numbers, image sniffing, auth cookies, CSRF, rate limits, and a live ciphertext relay. The flow test also reads the SQLite files and asserts that a known plaintext and password are absent.
+`npm test` checks key agreement, tampering, binding, group wrap (including the sender decrypting their own message), swapped envelopes, safety numbers, image sniffing, auth cookies, CSRF, rate limits, and a live ciphertext relay. The flow test reads the SQLite files, or the Postgres rows when `DATABASE_URL` names a database whose name contains `test`, and asserts that a known plaintext and password are absent.
 
 `npm run test:e2e` installs nothing extra if Google Chrome is already on `PATH`. It signs up three users in separate browser contexts, exchanges a text and an image with typing and read ticks, compares safety numbers, creates a three-person group, reloads to prove the IndexedDB key still decrypts, and checks the phone-width layout and dark theme.
 

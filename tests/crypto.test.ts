@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  b64decode,
+  b64encode,
   canonicalPublicJwk,
   clearKeyCache,
   derivePairwiseKey,
@@ -27,6 +29,15 @@ const conversationId = "d".repeat(32);
 
 function textPayload(senderId: string, text: string, conv = conversationId): PlainPayload {
   return { v: 1, type: "text", text, senderId, conversationId: conv, nonce: randomNonce() };
+}
+
+// Editing the base64 characters can decode to the same bytes when the text ends in padding such as "A=".
+function tamperCiphertext(ciphertext: string): string {
+  const bytes = b64decode(ciphertext);
+  if (bytes.length < 2) throw new Error("ciphertext too short to tamper");
+  const index = Math.floor(bytes.length / 2);
+  bytes[index] ^= 0x01;
+  return b64encode(bytes);
 }
 
 test("identity keys stay on the device and both sides share one AES key", async () => {
@@ -79,7 +90,8 @@ test("direct messages round-trip, reject tampering, and bind sender and chat", a
   });
   assert.equal(opened.type === "text" && opened.text, "pinecone-secret-9f3a");
 
-  const tampered = `${sealed.ciphertext.slice(0, -2)}${sealed.ciphertext.endsWith("A") ? "B" : "A"}`;
+  const tampered = tamperCiphertext(sealed.ciphertext);
+  assert.notEqual(tampered, sealed.ciphertext);
   await assert.rejects(() =>
     openMessage({
       type: "direct",

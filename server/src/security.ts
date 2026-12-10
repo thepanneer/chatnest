@@ -172,21 +172,22 @@ export function rateLimit(options: {
   name: string;
   max: () => number;
   windowMs: () => number;
-  key: (req: Request) => string;
+  key: (req: Request) => string | Promise<string>;
 }) {
   return (req: Request, res: Response, next: NextFunction) => {
-    const decision = takeToken(
-      `${options.name}:${options.key(req)}`,
-      Date.now(),
-      options.max(),
-      options.windowMs(),
-    );
-    if (!decision.ok) {
-      res.set("Retry-After", String(decision.retryAfter));
-      res.status(429).json({ error: "Too many attempts. Try again shortly." });
-      return;
-    }
-    next();
+    Promise.resolve()
+      .then(() => options.key(req))
+      .then((bucketKey) => {
+        if (res.headersSent) return;
+        const decision = takeToken(`${options.name}:${bucketKey}`, Date.now(), options.max(), options.windowMs());
+        if (!decision.ok) {
+          res.set("Retry-After", String(decision.retryAfter));
+          res.status(429).json({ error: "Too many attempts. Try again shortly." });
+          return;
+        }
+        next();
+      })
+      .catch(next);
   };
 }
 

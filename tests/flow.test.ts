@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { io, type Socket } from "socket.io-client";
 import { generateIdentity, openMessage, sealMessage, type MemberKey } from "../shared/crypto.ts";
+import { clearAllData, storedText, type DB } from "../server/src/db.ts";
 import { originAllowed, resetRateLimits, takeToken } from "../server/src/security.ts";
 import type { PublicJwk } from "../shared/crypto.ts";
 import type { WireConversation, WireMessage } from "../shared/types.ts";
@@ -17,6 +18,7 @@ process.env.NODE_ENV = "test";
 type Started = {
   url: string;
   dataDir: string;
+  db: DB;
   close: () => Promise<void>;
 };
 
@@ -27,6 +29,8 @@ test.before(async () => {
   const dataDir = await mkdtemp(path.join(tmpdir(), "chatnest-"));
   const { start } = await import("../server/src/index.ts");
   started = await start({ port: 0, host: "127.0.0.1", dataDir, silent: true });
+  if (started.db.kind === "postgres") await clearAllData(started.db);
+  console.log(`flow tests using ${started.db.kind}`);
 });
 
 test.after(async () => {
@@ -272,11 +276,17 @@ test("direct messages are ciphertext on the server and receipts move to read", a
   const denied = await outsider.client.request(`/api/conversations/${conversation.id}/messages`);
   assert.equal(denied.status, 404);
 
-  const dumped = Buffer.concat(
-    await Promise.all((await readdir(started.dataDir)).map((name) => readFile(path.join(started.dataDir, name)))),
-  );
-  assert.equal(dumped.includes(phrase), false);
-  assert.equal(dumped.includes("s3cret-Passphrase-92"), false);
+  if (started.db.kind === "postgres") {
+    const stored = await storedText(started.db);
+    assert.equal(stored.includes(phrase), false);
+    assert.equal(stored.includes("s3cret-Passphrase-92"), false);
+  } else {
+    const names = await readdir(started.dataDir);
+    assert.ok(names.some((name) => name.startsWith("chatnest.sqlite")));
+    const dumped = Buffer.concat(await Promise.all(names.map((name) => readFile(path.join(started.dataDir, name)))));
+    assert.equal(dumped.includes(phrase), false);
+    assert.equal(dumped.includes("s3cret-Passphrase-92"), false);
+  }
 });
 
 test("group fan-out hides history from a member added later", async () => {

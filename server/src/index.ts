@@ -21,8 +21,8 @@ export type Started = {
 
 export async function start(options: { port?: number; host?: string; dataDir?: string; silent?: boolean } = {}): Promise<Started> {
   const dataDir = options.dataDir || process.env.DATA_DIR || path.join(process.cwd(), "data");
-  const db = openDatabase(path.join(dataDir, "chatnest.sqlite"));
-  deleteExpiredSessions(db, Date.now());
+  const db = await openDatabase(path.join(dataDir, "chatnest.sqlite"));
+  await deleteExpiredSessions(db, Date.now());
 
   const app = express();
   if (process.env.TRUST_PROXY === "1") app.set("trust proxy", 1);
@@ -144,7 +144,8 @@ export async function start(options: { port?: number; host?: string; dataDir?: s
   const url = `http://127.0.0.1:${bound}`;
   if (!options.silent) {
     const published = configuredPublicOrigin();
-    console.log(`ChatNest listening on ${url}${published ? ` for ${published}` : ""}`);
+    const store = db.kind === "postgres" ? "Postgres" : `SQLite ${path.join(dataDir, "chatnest.sqlite")}`;
+    console.log(`ChatNest listening on ${url}${published ? ` for ${published}` : ""} (${store})`);
   }
 
   return {
@@ -155,7 +156,7 @@ export async function start(options: { port?: number; host?: string; dataDir?: s
     close: async () => {
       await new Promise<void>((resolve) => io.close(() => resolve()));
       await new Promise<void>((resolve) => server.close(() => resolve()));
-      db.close();
+      await db.close();
     },
   };
 }

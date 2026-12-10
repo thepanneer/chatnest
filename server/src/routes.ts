@@ -54,9 +54,17 @@ import {
 
 export type RealtimeHooks = {
   isOnline(userId: string): boolean;
-  conversationReady(conversationId: string, memberIds: string[]): void;
-  identityChanged(userId: string): void;
+  conversationReady(conversationId: string, memberIds: string[]): void | Promise<void>;
+  identityChanged(userId: string): void | Promise<void>;
 };
+
+function asyncRoute(handler: (req: Request, res: Response) => Promise<void>) {
+  return (req: Request, res: Response, next: (error?: unknown) => void) => {
+    Promise.resolve()
+      .then(() => handler(req, res))
+      .catch(next);
+  };
+}
 
 function parseKey(value: string | null): PublicJwk | null {
   if (!value) return null;
@@ -108,9 +116,9 @@ function toMessage(row: MessageRow, receipts: Receipt[]): WireMessage {
   };
 }
 
-function receiptMap(db: DB, rows: MessageRow[]): Map<string, Receipt[]> {
+async function receiptMap(db: DB, rows: MessageRow[]): Promise<Map<string, Receipt[]>> {
   const grouped = new Map<string, Receipt[]>();
-  for (const receipt of receiptsFor(
+  for (const receipt of await receiptsFor(
     db,
     rows.map((row) => row.id),
   )) {
@@ -121,28 +129,33 @@ function receiptMap(db: DB, rows: MessageRow[]): Map<string, Receipt[]> {
   return grouped;
 }
 
-function presentConversation(db: DB, hooks: RealtimeHooks, conversationId: string, viewerId: string): WireConversation {
-  const conversation = getConversation(db, conversationId);
-  if (!conversation || !isMember(db, conversationId, viewerId)) throw new HttpError(404, "Chat not found");
-  const members = listMembers(db, conversationId).map((row) => toMember(row, hooks));
-  const latest = lastMessage(db, conversationId);
-  const receipts = latest ? receiptMap(db, [latest]).get(latest.id) ?? [] : [];
+async function presentConversation(
+  db: DB,
+  hooks: RealtimeHooks,
+  conversationId: string,
+  viewerId: string,
+): Promise<WireConversation> {
+  const conversation = await getConversation(db, conversationId);
+  if (!conversation || !(await isMember(db, conversationId, viewerId))) throw new HttpError(404, "Chat not found");
+  const members = (await listMembers(db, conversationId)).map((row) => toMember(row, hooks));
+  const latest = await lastMessage(db, conversationId);
+  const receipts = latest ? (await receiptMap(db, [latest])).get(latest.id) ?? [] : [];
   return {
     id: conversation.id,
     type: conversation.type,
     name: conversation.name,
     createdAt: conversation.created_at,
     updatedAt: conversation.updated_at,
-    unread: countUnread(db, conversation.id, viewerId),
+    unread: await countUnread(db, conversation.id, viewerId),
     members,
     lastMessage: latest ? toMessage(latest, receipts) : null,
   };
 }
 
-function requireUser(db: DB, req: Request): UserRow {
+async function requireUser(db: DB, req: Request): Promise<UserRow> {
   const sessionId = req.cookies?.cn_session;
   if (typeof sessionId !== "string") throw new HttpError(401, "Unauthorized");
-  const user = getSessionUser(db, sessionId, Date.now());
+  const user = await getSessionUser(db, sessionId, Date.now());
   if (!user) throw new HttpError(401, "Unauthorized");
   return user;
 }
@@ -176,9 +189,9 @@ export function createApi(db: DB, hooks: RealtimeHooks): Router {
     name: "search",
     max: () => 60,
     windowMs: () => 60_000,
-    key: (req) => {
+    key: async (req) => {
       try {
-        return requireUser(db, req).id;
+        return (await requireUser(db, req)).id;
       } catch {
         return clientIp(req);
       }
@@ -203,12 +216,12 @@ export function createApi(db: DB, hooks: RealtimeHooks): Router {
     res.json({ ok: true });
   });
 
-  router.post("/auth/register", authIpLimit, authUserLimit, (req, res) => {
+  router.post("/auth/register", authIpLimit, authUserLimit, asyncRoute(async (req, res) => {
     const parsed = registerSchema.safeParse(req.body);
     if (!parsed.success) throw new HttpError(400, zodMessage(parsed.error));
     const publicKey = parsePublicKey(parsed.data.publicKey);
     const now = Date.now();
-    const user = createUser(db, {
+    const user = await createUser(db, {
       id: newId(),
       username: parsed.data.username,
       displayName: parsed.data.displayName,
@@ -218,50 +231,50 @@ export function createApi(db: DB, hooks: RealtimeHooks): Router {
     });
     if (!user) throw new HttpError(409, "That username is taken");
     const sessionId = newToken();
-    createSession(db, sessionId, user.id, sessionExpiry(now), now);
+    await createSession(db, sessionId, user.id, sessionExpiry(now), now);
     setSessionCookie(res, req, sessionId);
     res.status(201).json({ user: toPublicUser(user) });
-  });
+  }));
 
-  router.post("/auth/login", authIpLimit, authUserLimit, (req, res) => {
+  router.post("/auth/login", authIpLimit, authUserLimit, asyncRoute(async (req, res) => {
     const parsed = loginSchema.safeParse(req.body);
     if (!parsed.success) throw new HttpError(400, zodMessage(parsed.error));
-    const authUser = getAuthUser(db, parsed.data.username);
+    const authUser = await getAuthUser(db, parsed.data.username);
     const hash = authUser?.password_hash ?? dummyPasswordHash();
     const matches = verifyPassword(parsed.data.password, hash);
     if (!authUser || !matches) throw new HttpError(401, "Invalid username or password");
     const now = Date.now();
     const sessionId = newToken();
-    createSession(db, sessionId, authUser.id, sessionExpiry(now), now);
+    await createSession(db, sessionId, authUser.id, sessionExpiry(now), now);
     setSessionCookie(res, req, sessionId);
     res.json({ user: toPublicUser(authUser) });
-  });
+  }));
 
-  router.post("/auth/logout", (req, res) => {
+  router.post("/auth/logout", asyncRoute(async (req, res) => {
     const sessionId = req.cookies?.cn_session;
-    if (typeof sessionId === "string") deleteSession(db, sessionId);
+    if (typeof sessionId === "string") await deleteSession(db, sessionId);
     clearSessionCookie(res, req);
     res.json({ ok: true });
-  });
+  }));
 
-  router.get("/auth/me", (req, res) => {
-    res.json({ user: toPublicUser(requireUser(db, req)) });
-  });
+  router.get("/auth/me", asyncRoute(async (req, res) => {
+    res.json({ user: toPublicUser(await requireUser(db, req)) });
+  }));
 
-  router.post("/auth/public-key", (req, res) => {
-    const user = requireUser(db, req);
+  router.post("/auth/public-key", asyncRoute(async (req, res) => {
+    const user = await requireUser(db, req);
     const parsed = publicKeyBodySchema.safeParse(req.body);
     if (!parsed.success) throw new HttpError(400, "Invalid public key");
     const publicKey = parsePublicKey(parsed.data.publicKey);
-    setPublicKey(db, user.id, JSON.stringify(publicKey));
-    hooks.identityChanged(user.id);
-    const updated = getUserById(db, user.id);
+    await setPublicKey(db, user.id, JSON.stringify(publicKey));
+    await hooks.identityChanged(user.id);
+    const updated = await getUserById(db, user.id);
     if (!updated) throw new HttpError(401, "Unauthorized");
     res.json({ user: toPublicUser(updated) });
-  });
+  }));
 
-  router.get("/users/search", searchLimit, (req, res) => {
-    const user = requireUser(db, req);
+  router.get("/users/search", searchLimit, asyncRoute(async (req, res) => {
+    const user = await requireUser(db, req);
     const query = String(req.query.q || "")
       .toLowerCase()
       .replace(/[^a-z0-9_]/g, "");
@@ -269,95 +282,96 @@ export function createApi(db: DB, hooks: RealtimeHooks): Router {
       res.json({ users: [] satisfies UserSearchHit[] });
       return;
     }
-    const users: UserSearchHit[] = searchUsers(db, query, user.id).map((row) => ({
+    const users: UserSearchHit[] = (await searchUsers(db, query, user.id)).map((row) => ({
       id: row.id,
       username: row.username,
       displayName: row.display_name,
     }));
     res.json({ users });
-  });
+  }));
 
-  router.get("/conversations", (req, res) => {
-    const user = requireUser(db, req);
-    const conversations = listConversationsFor(db, user.id).map((row) =>
-      presentConversation(db, hooks, row.id, user.id),
+  router.get("/conversations", asyncRoute(async (req, res) => {
+    const user = await requireUser(db, req);
+    const conversations = await Promise.all(
+      (await listConversationsFor(db, user.id)).map((row) => presentConversation(db, hooks, row.id, user.id)),
     );
     res.json({ conversations });
-  });
+  }));
 
-  router.post("/conversations/direct", (req, res) => {
-    const user = requireUser(db, req);
+  router.post("/conversations/direct", asyncRoute(async (req, res) => {
+    const user = await requireUser(db, req);
     const parsed = directSchema.safeParse(req.body);
     if (!parsed.success) throw new HttpError(400, zodMessage(parsed.error));
     if (parsed.data.username === user.username) throw new HttpError(400, "You can't start a chat with yourself");
-    const other = getUserByUsername(db, parsed.data.username);
+    const other = await getUserByUsername(db, parsed.data.username);
     if (!other || !other.public_key_jwk) throw new HttpError(404, "No one with that username has a key yet");
-    const conversation = createDirect(db, newId(), user.id, other.id, Date.now());
-    hooks.conversationReady(conversation.id, [user.id, other.id]);
-    res.json({ conversation: presentConversation(db, hooks, conversation.id, user.id) });
-  });
+    const conversation = await createDirect(db, newId(), user.id, other.id, Date.now());
+    await hooks.conversationReady(conversation.id, [user.id, other.id]);
+    res.json({ conversation: await presentConversation(db, hooks, conversation.id, user.id) });
+  }));
 
-  router.post("/conversations/group", (req, res) => {
-    const user = requireUser(db, req);
+  router.post("/conversations/group", asyncRoute(async (req, res) => {
+    const user = await requireUser(db, req);
     const parsed = groupSchema.safeParse(req.body);
     if (!parsed.success) throw new HttpError(400, zodMessage(parsed.error));
     const usernames = [...new Set(parsed.data.usernames)].filter((username) => username !== user.username);
     if (usernames.length === 0) throw new HttpError(400, "Add at least one other person");
     const memberIds = [user.id];
     for (const username of usernames) {
-      const member = getUserByUsername(db, username);
+      const member = await getUserByUsername(db, username);
       if (!member || !member.public_key_jwk) throw new HttpError(404, `No user named ${username}`);
       memberIds.push(member.id);
     }
     if (memberIds.length > 16) throw new HttpError(400, "Groups can have at most 16 people");
-    const conversation = createGroup(db, {
+    const conversation = await createGroup(db, {
       id: newId(),
       name: parsed.data.name,
       creatorId: user.id,
       memberIds,
       now: Date.now(),
     });
-    hooks.conversationReady(conversation.id, memberIds);
-    res.status(201).json({ conversation: presentConversation(db, hooks, conversation.id, user.id) });
-  });
+    await hooks.conversationReady(conversation.id, memberIds);
+    res.status(201).json({ conversation: await presentConversation(db, hooks, conversation.id, user.id) });
+  }));
 
-  router.post("/conversations/:id/members", (req, res) => {
-    const user = requireUser(db, req);
+  router.post("/conversations/:id/members", asyncRoute(async (req, res) => {
+    const user = await requireUser(db, req);
     if (!isId(req.params.id)) throw new HttpError(404, "Chat not found");
-    const role = memberRole(db, req.params.id, user.id);
+    const role = await memberRole(db, req.params.id, user.id);
     if (!role) throw new HttpError(404, "Chat not found");
     if (role !== "admin") throw new HttpError(403, "Only a group admin can add people");
-    const conversation = getConversation(db, req.params.id);
+    const conversation = await getConversation(db, req.params.id);
     if (!conversation || conversation.type !== "group") throw new HttpError(404, "Chat not found");
     const parsed = memberSchema.safeParse(req.body);
     if (!parsed.success) throw new HttpError(400, zodMessage(parsed.error));
-    const member = getUserByUsername(db, parsed.data.username);
+    const member = await getUserByUsername(db, parsed.data.username);
     if (!member || !member.public_key_jwk) throw new HttpError(404, "No one with that username has a key yet");
-    if (isMember(db, conversation.id, member.id)) throw new HttpError(409, "They're already in this group");
-    const members = listMembers(db, conversation.id);
+    if (await isMember(db, conversation.id, member.id)) throw new HttpError(409, "They're already in this group");
+    const members = await listMembers(db, conversation.id);
     if (members.length >= 16) throw new HttpError(400, "Groups can have at most 16 people");
-    addMember(db, conversation.id, member.id, Date.now());
-    hooks.conversationReady(
+    await addMember(db, conversation.id, member.id, Date.now());
+    const updatedMembers = await listMembers(db, conversation.id);
+    await hooks.conversationReady(
       conversation.id,
-      listMembers(db, conversation.id).map((row) => row.id),
+      updatedMembers.map((row) => row.id),
     );
-    res.json({ conversation: presentConversation(db, hooks, conversation.id, user.id) });
-  });
+    res.json({ conversation: await presentConversation(db, hooks, conversation.id, user.id) });
+  }));
 
-  router.get("/conversations/:id/messages", (req, res) => {
-    const user = requireUser(db, req);
-    if (!isId(req.params.id) || !isMember(db, req.params.id, user.id)) throw new HttpError(404, "Chat not found");
+  router.get("/conversations/:id/messages", asyncRoute(async (req, res) => {
+    const user = await requireUser(db, req);
+    if (!isId(req.params.id) || !(await isMember(db, req.params.id, user.id))) throw new HttpError(404, "Chat not found");
     const limitRaw = Number(req.query.limit ?? 100);
     const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(Math.floor(limitRaw), 1), 200) : 100;
     const beforeRaw = req.query.beforeSeq == null ? null : Number(req.query.beforeSeq);
     const beforeSeq = beforeRaw != null && Number.isInteger(beforeRaw) && beforeRaw > 0 ? beforeRaw : null;
-    const page = listMessages(db, req.params.id, limit, beforeSeq);
-    const receipts = receiptMap(db, page.rows);
+    const page = await listMessages(db, req.params.id, limit, beforeSeq);
+    const receipts = await receiptMap(db, page.rows);
     res.json({
       messages: page.rows.map((row) => toMessage(row, receipts.get(row.id) ?? [])),
       hasMore: page.hasMore,
     });
-  });
+  }));
 
   router.use((_req, res) => {
     res.status(404).json({ error: "Not found" });
