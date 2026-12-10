@@ -1,0 +1,13 @@
+node_modules
+dist
+data
+playwright-report
+test-results
+blob-report
+e2e/screenshots
+*.log
+.env
+.DS_Store
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
