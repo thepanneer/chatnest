@@ -2,6 +2,7 @@ import { Router, type Request, type Response } from "express";
 import type { Envelope, PublicJwk } from "../../shared/crypto.ts";
 import type { Member, PublicUser, Receipt, UserSearchHit, WireConversation, WireMessage } from "../../shared/types.ts";
 import { iceServersFromEnv } from "./calls.ts";
+import { attachOtpRoutes } from "./otp-routes.ts";
 import {
   addMember,
   avatarTimes,
@@ -12,6 +13,7 @@ import {
   createUser,
   deleteAvatar,
   deleteSession,
+  getAccountContact,
   getAuthUser,
   getAvatar,
   getConversation,
@@ -170,6 +172,11 @@ async function presentConversation(
   };
 }
 
+async function accountResponse(db: DB, row: UserRow) {
+  const contact = await getAccountContact(db, row.id);
+  return { user: await presentUser(db, row), phone: contact.phone, email: contact.email };
+}
+
 async function requireUser(db: DB, req: Request): Promise<UserRow> {
   const sessionId = req.cookies?.cn_session;
   if (typeof sessionId !== "string") throw new HttpError(401, "Unauthorized");
@@ -251,7 +258,7 @@ export function createApi(db: DB, hooks: RealtimeHooks): Router {
     const sessionId = newToken();
     await createSession(db, sessionId, user.id, sessionExpiry(now), now);
     setSessionCookie(res, req, sessionId);
-    res.status(201).json({ user: await presentUser(db, user) });
+    res.status(201).json(await accountResponse(db, user));
   }));
 
   router.post("/auth/login", authIpLimit, authUserLimit, asyncRoute(async (req, res) => {
@@ -265,7 +272,7 @@ export function createApi(db: DB, hooks: RealtimeHooks): Router {
     const sessionId = newToken();
     await createSession(db, sessionId, authUser.id, sessionExpiry(now), now);
     setSessionCookie(res, req, sessionId);
-    res.json({ user: await presentUser(db, authUser) });
+    res.json(await accountResponse(db, authUser));
   }));
 
   router.post("/auth/logout", asyncRoute(async (req, res) => {
@@ -276,7 +283,7 @@ export function createApi(db: DB, hooks: RealtimeHooks): Router {
   }));
 
   router.get("/auth/me", asyncRoute(async (req, res) => {
-    res.json({ user: await presentUser(db, await requireUser(db, req)) });
+    res.json(await accountResponse(db, await requireUser(db, req)));
   }));
 
   router.post("/auth/public-key", asyncRoute(async (req, res) => {
@@ -437,6 +444,8 @@ export function createApi(db: DB, hooks: RealtimeHooks): Router {
       hasMore: page.hasMore,
     });
   }));
+
+  attachOtpRoutes(router, db, (row) => accountResponse(db, row), asyncRoute);
 
   router.use((_req, res) => {
     res.status(404).json({ error: "Not found" });

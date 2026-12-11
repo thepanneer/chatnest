@@ -191,13 +191,13 @@ export function rateLimit(options: {
   };
 }
 
-const usernameSchema = z
+export const usernameSchema = z
   .string()
   .trim()
   .toLowerCase()
   .regex(/^[a-z0-9_]{3,20}$/, "Usernames are 3–20 characters: letters, numbers, and underscores");
 
-const displaySchema = z
+export const displaySchema = z
   .string()
   .trim()
   .min(1, "Enter a display name")

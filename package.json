@@ -14,7 +14,7 @@
     "build": "vite build --config client/vite.config.ts",
     "start": "tsx server/src/main.ts",
     "typecheck": "tsc -p tsconfig.server.json && tsc -p tsconfig.client.json",
-    "test": "node --import tsx --test --test-concurrency=1 tests/crypto.test.ts tests/flow.test.ts",
+    "test": "node --import tsx --test --test-concurrency=1 tests/crypto.test.ts tests/otp.test.ts tests/flow.test.ts",
     "test:e2e": "playwright test -c e2e/playwright.config.ts"
   },
   "dependencies": {
@@ -23,6 +23,8 @@
     "cookie-parser": "^1.4.7",
     "express": "^4.21.2",
     "helmet": "^8.0.0",
+    "libphonenumber-js": "^1.13.18",
+    "nodemailer": "^10.6.6",
     "pg": "^8.23.1",
     "socket.io": "^4.8.1",
     "tsx": "^4.19.2",
@@ -37,6 +39,7 @@
     "@types/cookie-parser": "^1.4.8",
     "@types/express": "^4.17.21",
     "@types/node": "^22.10.5",
+    "@types/nodemailer": "^8.0.2",
     "@types/pg": "^8.23.1",
     "@types/react": "^18.3.18",
     "@types/react-dom": "^18.3.5",

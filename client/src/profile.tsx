@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
+import { parsePhoneNumberFromString } from "libphonenumber-js";
 import { safetyNumber } from "@shared/crypto";
 import { renderSquareAvatar } from "./avatar";
+import { OtpLink } from "./otp-auth";
 import { useChat, type Conv } from "./store";
 import { UserAvatar } from "./avatar-view";
 
@@ -21,6 +23,7 @@ export function ProfileDialog({ onClose }: { onClose: () => void }) {
   const [pending, setPending] = useState<{ bytes: Uint8Array; mime: "image/webp" | "image/jpeg" } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [link, setLink] = useState<"phone" | "email" | null>(null);
   const rev = state.avatarRev[me.id];
   useEscape(onClose);
 
@@ -104,6 +107,17 @@ export function ProfileDialog({ onClose }: { onClose: () => void }) {
         <p className="muted center">
           {me.displayName} <span>@{me.username}</span>
         </p>
+        <div className="contact-lines">
+          <p data-testid="profile-phone">{me.phone ? parsePhoneNumberFromString(me.phone)?.formatInternational() || me.phone : "No phone number"}</p>
+          <button type="button" className="text-button" data-testid="profile-phone-add" onClick={() => setLink(link === "phone" ? null : "phone")}>
+            {me.phone ? "Change phone" : "Add phone"}
+          </button>
+          <p data-testid="profile-email">{me.email || "No email"}</p>
+          <button type="button" className="text-button" data-testid="profile-email-add" onClick={() => setLink(link === "email" ? null : "email")}>
+            {me.email ? "Change email" : "Add email"}
+          </button>
+        </div>
+        {link && <OtpLink channel={link} onDone={() => setLink(null)} />}
         <p className="muted tiny center">Photos are cropped to a square and saved at 256×256.</p>
         <label className="btn-ghost file-label">
           Choose photo

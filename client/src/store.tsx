@@ -24,6 +24,8 @@ export type Me = {
   username: string;
   displayName: string;
   publicKey: PublicJwk;
+  phone: string | null;
+  email: string | null;
 };
 
 export type Msg = {
@@ -603,8 +605,10 @@ function createChatStore() {
     markIncoming(conversationId);
   }
 
-  async function enter(user: PublicUser) {
+  async function enter(user: PublicUser, contact?: { phone?: string | null; email?: string | null }) {
     state = { ...state, me: null, serverKey: user.publicKey, keyStatus: "unknown" };
+    const phone = contact?.phone ?? null;
+    const email = contact?.email ?? null;
     const local = await loadIdentity(user.username);
     if (!local) {
       update((current) => ({
@@ -614,6 +618,8 @@ function createChatStore() {
           username: user.username,
           displayName: user.displayName,
           publicKey: user.publicKey ?? { kty: "EC", crv: "P-256", x: "", y: "" },
+          phone,
+          email,
         },
         serverKey: user.publicKey,
         keyStatus: "missing",
@@ -629,6 +635,8 @@ function createChatStore() {
       username: user.username,
       displayName: user.displayName,
       publicKey: local.publicJwk,
+      phone,
+      email,
     };
     if (mismatch) {
       update((current) => ({
@@ -756,8 +764,8 @@ function createChatStore() {
       document.addEventListener("visibilitychange", onVisible);
       try {
         await ensureCsrf();
-        const { user } = await api<{ user: PublicUser }>("/api/auth/me");
-        await enter(user);
+        const session = await api<{ user: PublicUser; phone?: string | null; email?: string | null }>("/api/auth/me");
+        await enter(session.user, { phone: session.phone, email: session.email });
       } catch (error) {
         if (!(error instanceof ApiError) || error.status !== 401) notify(friendly(error));
       } finally {
@@ -773,6 +781,9 @@ function createChatStore() {
     dismissNotice() {
       notify(null);
     },
+    clearAuth() {
+      update((current) => ({ ...current, authError: null }));
+    },
     toggleTheme() {
       const theme = state.theme === "dark" ? "light" : "dark";
       document.documentElement.dataset.theme = theme;
@@ -783,14 +794,14 @@ function createChatStore() {
       update((current) => ({ ...current, busy: true, authError: null }));
       try {
         const created = await generateIdentity();
-        const { user } = await api<{ user: PublicUser }>("/api/auth/register", {
+        const session = await api<{ user: PublicUser; phone?: string | null; email?: string | null }>("/api/auth/register", {
           method: "POST",
           body: JSON.stringify({ ...input, publicKey: created.publicJwk }),
         });
-        await saveIdentity(user.username, created.privateKey, created.publicJwk);
+        await saveIdentity(session.user.username, created.privateKey, created.publicJwk);
         identity = created;
         clearKeyCache();
-        await enter({ ...user, publicKey: created.publicJwk });
+        await enter({ ...session.user, publicKey: created.publicJwk }, session);
       } catch (error) {
         update((current) => ({ ...current, authError: friendly(error) }));
       } finally {
@@ -800,16 +811,66 @@ function createChatStore() {
     async login(input: { username: string; password: string }) {
       update((current) => ({ ...current, busy: true, authError: null }));
       try {
-        const { user } = await api<{ user: PublicUser }>("/api/auth/login", {
+        const session = await api<{ user: PublicUser; phone?: string | null; email?: string | null }>("/api/auth/login", {
           method: "POST",
           body: JSON.stringify(input),
         });
-        await enter(user);
+        await enter(session.user, session);
       } catch (error) {
         update((current) => ({ ...current, authError: friendly(error) }));
       } finally {
         update((current) => ({ ...current, busy: false }));
       }
+    },
+    sendOtp(input: { channel: "phone" | "email"; target: string; purpose: "signup" | "login" | "link" }) {
+      return api<{ ok: boolean; retryAfterMs: number; demo: boolean; demoCode?: string; alreadyVerified?: boolean }>("/api/auth/otp/send", {
+        method: "POST",
+        body: JSON.stringify(input),
+      });
+    },
+    async registerWithOtp(input: { channel: "phone" | "email"; target: string; code: string; username: string; displayName: string }) {
+      update((current) => ({ ...current, busy: true, authError: null }));
+      try {
+        const created = await generateIdentity();
+        const session = await api<{ user: PublicUser; phone?: string | null; email?: string | null }>("/api/auth/otp/verify", {
+          method: "POST",
+          body: JSON.stringify({ ...input, purpose: "signup", publicKey: created.publicJwk }),
+        });
+        await saveIdentity(session.user.username, created.privateKey, created.publicJwk);
+        identity = created;
+        clearKeyCache();
+        await enter({ ...session.user, publicKey: created.publicJwk }, session);
+      } catch (error) {
+        update((current) => ({ ...current, authError: friendly(error) }));
+        throw error;
+      } finally {
+        update((current) => ({ ...current, busy: false, booting: false }));
+      }
+    },
+    async loginWithOtp(input: { channel: "phone" | "email"; target: string; code: string }) {
+      update((current) => ({ ...current, busy: true, authError: null }));
+      try {
+        const session = await api<{ user: PublicUser; phone?: string | null; email?: string | null }>("/api/auth/otp/verify", {
+          method: "POST",
+          body: JSON.stringify({ ...input, purpose: "login" }),
+        });
+        await enter(session.user, session);
+      } catch (error) {
+        update((current) => ({ ...current, authError: friendly(error) }));
+        throw error;
+      } finally {
+        update((current) => ({ ...current, busy: false }));
+      }
+    },
+    async linkWithOtp(input: { channel: "phone" | "email"; target: string; code: string }) {
+      const session = await api<{ phone: string | null; email: string | null }>("/api/auth/otp/verify", {
+        method: "POST",
+        body: JSON.stringify({ ...input, purpose: "link" }),
+      });
+      update((current) => ({
+        ...current,
+        me: current.me ? { ...current.me, phone: session.phone, email: session.email } : current.me,
+      }));
     },
     async logout() {
       try {

@@ -104,6 +104,23 @@ Required and common variables:
 | `COOKIE_SECURE` | Unset: Secure when the request is HTTPS. `1` forces it. `0` keeps cookies usable on plain HTTP |
 | `BCRYPT_ROUNDS` | Default `12` |
 | `ICE_SERVERS` | JSON array of RTCIceServer objects for 1:1 voice calls. Unset uses `stun:stun.l.google.com:19302` and `stun:stun1.l.google.com:19302`. Add a TURN URL, username, and credential when callers are on networks that block direct UDP |
+| `OTP_HMAC_SECRET` | Secret for HMAC-SHA256 one-time codes. Set a long random value in production. Unset generates one for the life of the process |
+| `OTP_DEMO_MODE` | `1` shows the code on screen, with a demo banner, for each channel that has no real provider. Twilio disables it for SMS. SMTP and Resend disable it for email |
+| `SMS_PROVIDER` | `twilio` or `console`. `console` logs the code on the server. Unset, with demo mode, shows the code in the browser |
+| `TWILIO_ACCOUNT_SID` | Twilio account SID |
+| `TWILIO_AUTH_TOKEN` | Twilio auth token. Never logged |
+| `TWILIO_FROM` | Sender number. Use this or `TWILIO_MESSAGING_SERVICE_SID` |
+| `TWILIO_MESSAGING_SERVICE_SID` | Twilio Messaging Service instead of a from number |
+| `TWILIO_VERIFY_SERVICE_SID` | When set, SMS codes are issued and checked by Twilio Verify |
+| `EMAIL_PROVIDER` | `smtp`, `resend`, or `console` |
+| `EMAIL_FROM` | From address for SMTP and Resend, for example `ChatNest <codes@example.com>` |
+| `SMTP_HOST` | SMTP server. Gmail: `smtp.gmail.com`. Brevo: `smtp-relay.brevo.com` |
+| `SMTP_PORT` | Default `587`. Port `465` turns on TLS |
+| `SMTP_SECURE` | `1` for TLS. Otherwise inferred from port 465 |
+| `SMTP_USER` | SMTP username |
+| `SMTP_PASS` | SMTP password, such as a Gmail app password or a Brevo SMTP key |
+| `RESEND_API_KEY` | Resend API key. Mail is sent with `POST https://api.resend.com/emails` |
+| `OTP_RESEND_MS` | Resend cooldown. Default 45 seconds, clamped to 30–60 seconds |
 
 There is no session secret and no JWT signing key. Session ids are random 256-bit tokens stored in Postgres or SQLite. Protect that database: it holds password hashes, the social graph, session tokens, and ciphertext.
 
@@ -111,9 +128,20 @@ Render's free web service disk is ephemeral, so a restart drops a SQLite file. S
 
 Rate limits default to 8 login attempts per username and 40 per IP each 15 minutes, and 12 messages per 10 seconds. Override them with `AUTH_RATE_USER_MAX`, `AUTH_RATE_IP_MAX`, `AUTH_RATE_WINDOW_MS`, `MSG_RATE_MAX`, and `MSG_RATE_WINDOW_MS`. The full list is in `.env.example`.
 
+### Phone and email codes
+
+A code is 6 digits from a cryptographic random number. The server stores HMAC-SHA256 of the code, bound to the channel, address, and purpose, and never the code itself. Phone codes expire in 5 minutes. Email codes expire in 10 minutes. A code is single-use, allows 5 wrong attempts, and cannot be resent for 30–60 seconds (default 45). Sends and checks are rate limited per phone or email and per IP. Wrong codes, expired codes, and codes for an address that has no account all return the same message. Production logs do not include the code unless `SMS_PROVIDER` or `EMAIL_PROVIDER` is `console`.
+
+`OTP_DEMO_MODE=1` is the way to use a channel before its provider is set. The browser shows a banner, "Demo mode: SMS is not configured" or "Demo mode: email is not configured", and the code. Setting `SMS_PROVIDER=twilio` turns that banner off for phone even if demo mode is still on. Setting `EMAIL_PROVIDER` to `smtp` or `resend` does the same for email. Console mode logs the code for development and tests; with demo mode also on, the screen shows it too.
+
+Defaults are 5 sends and 10 checks per address each 15 minutes, and 20 sends and 40 checks per IP. Override them with `OTP_SEND_TARGET_MAX`, `OTP_SEND_IP_MAX`, `OTP_VERIFY_TARGET_MAX`, `OTP_VERIFY_IP_MAX`, and `OTP_RATE_WINDOW_MS`.
+
+Twilio uses the Messages API with `TWILIO_FROM` or `TWILIO_MESSAGING_SERVICE_SID`. If `TWILIO_VERIFY_SERVICE_SID` is set, Twilio Verify issues and checks the SMS instead. Email uses nodemailer for SMTP (Gmail app passwords and Brevo SMTP both work) or the Resend HTTPS API. The message is a short ChatNest text and HTML note with the code and the 10 minute expiry. `SMS_PROVIDER=firebase` is not implemented.
+
 ## What you can do
 
 - Sign up and log in with a username, display name, and password. Passwords are hashed with bcrypt. The session is an `HttpOnly` `SameSite=Lax` cookie, and it is `Secure` when the request is HTTPS.
+- Sign up or log in with a phone number or an email address and a 6-digit code. Username and password keep working. An existing account can add a phone or email from Profile. Phone numbers are stored in E.164 and emails are stored in lowercase. Each value belongs to one account.
 - Search people by username and start a 1:1 chat.
 - Create a group, name it, and add members (the creator is the admin).
 - Send and receive text in real time over Socket.IO, with a typing indicator, online / last seen, and sent / delivered / read ticks.

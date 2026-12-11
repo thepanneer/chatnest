@@ -34,6 +34,10 @@ export default defineConfig({
       ...process.env,
       BCRYPT_ROUNDS: "8",
       NODE_ENV: "development",
+      SMS_PROVIDER: "console",
+      EMAIL_PROVIDER: "console",
+      OTP_DEMO_MODE: "1",
+      OTP_HMAC_SECRET: "e2e-otp-secret-value",
     },
   },
 });

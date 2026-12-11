@@ -695,6 +695,197 @@ test("call signaling stays inside the direct conversation", async () => {
   assert.match(groupCall.error || "", /direct/);
 });
 
+async function sendWhenReady(
+  client: Client,
+  body: { channel: string; target: string; purpose: string },
+) {
+  let response = await client.request("/api/auth/otp/send", { method: "POST", body });
+  if (response.status === 429) {
+    const wait = Number(response.headers.get("retry-after") || 31);
+    await new Promise((resolve) => setTimeout(resolve, (wait + 1) * 1000));
+    response = await client.request("/api/auth/otp/send", { method: "POST", body });
+  }
+  return response;
+}
+
+test("phone and email codes sign up, log in, and do not reveal registration", async () => {
+  const previous = {
+    SMS_PROVIDER: process.env.SMS_PROVIDER,
+    EMAIL_PROVIDER: process.env.EMAIL_PROVIDER,
+    OTP_DEMO_MODE: process.env.OTP_DEMO_MODE,
+    OTP_HMAC_SECRET: process.env.OTP_HMAC_SECRET,
+  };
+  process.env.SMS_PROVIDER = "console";
+  process.env.EMAIL_PROVIDER = "console";
+  process.env.OTP_DEMO_MODE = "1";
+  process.env.OTP_HMAC_SECRET = "flow-test-otp-secret";
+  const logs: string[] = [];
+  const originalInfo = console.info;
+  console.info = (...args: unknown[]) => {
+    logs.push(args.map(String).join(" "));
+  };
+  try {
+    const phone = `+1415555${String(2600 + Math.floor(Math.random() * 800)).padStart(4, "0")}`;
+    const email = `ada${Date.now().toString(36)}@example.com`;
+    const identity = await generateIdentity();
+    const guest = new Client();
+    await guest.csrf();
+    const missingCsrf = await guest.request("/api/auth/otp/send", {
+      method: "POST",
+      csrf: false,
+      body: { channel: "phone", target: phone, purpose: "signup" },
+    });
+    assert.equal(missingCsrf.status, 403);
+
+    const sent = await guest.request("/api/auth/otp/send", {
+      method: "POST",
+      body: { channel: "phone", target: phone, purpose: "signup" },
+    });
+    assert.equal(sent.status, 200);
+    assert.equal(sent.data.demo, true);
+    const phoneCode = String(sent.data.demoCode);
+    assert.match(phoneCode, /^\d{6}$/);
+    assert.match(logs.join("\n"), new RegExp(phoneCode));
+    const cooled = await guest.request("/api/auth/otp/send", {
+      method: "POST",
+      body: { channel: "phone", target: phone, purpose: "signup" },
+    });
+    assert.equal(cooled.status, 429);
+
+    const bad = await guest.request("/api/auth/otp/verify", {
+      method: "POST",
+      body: {
+        channel: "phone",
+        target: phone,
+        purpose: "signup",
+        code: phoneCode === "000000" ? "000001" : "000000",
+        username: "otpphone",
+        displayName: "Otp Phone",
+        publicKey: identity.publicJwk,
+      },
+    });
+    assert.equal(bad.status, 400);
+    assert.equal(bad.data.error, "That code is incorrect or expired.");
+
+    const created = await guest.request("/api/auth/otp/verify", {
+      method: "POST",
+      body: {
+        channel: "phone",
+        target: phone,
+        purpose: "signup",
+        code: phoneCode,
+        username: "otpphone",
+        displayName: "Otp Phone",
+        publicKey: identity.publicJwk,
+      },
+    });
+    assert.equal(created.status, 201, JSON.stringify(created.data));
+    assert.equal((created.data.user as { username: string }).username, "otpphone");
+    assert.equal(created.data.phone, phone);
+    assert.equal(created.data.email, null);
+    const again = await guest.request("/api/auth/otp/verify", {
+      method: "POST",
+      body: {
+        channel: "phone",
+        target: phone,
+        purpose: "signup",
+        code: phoneCode,
+        username: "otpphone2",
+        displayName: "Otp Phone",
+        publicKey: identity.publicJwk,
+      },
+    });
+    assert.equal(again.status, 400);
+
+    await guest.request("/api/auth/logout", { method: "POST", body: {} });
+    const loginSent = await sendWhenReady(guest, { channel: "phone", target: phone, purpose: "login" });
+    assert.equal(loginSent.status, 200, JSON.stringify(loginSent.data));
+    const loggedIn = await guest.request("/api/auth/otp/verify", {
+      method: "POST",
+      body: { channel: "phone", target: phone, purpose: "login", code: String(loginSent.data.demoCode) },
+    });
+    assert.equal(loggedIn.status, 200, JSON.stringify(loggedIn.data));
+    assert.equal(loggedIn.data.phone, phone);
+    await guest.request("/api/auth/logout", { method: "POST", body: {} });
+
+    const unknownPhone = "+14155550199";
+    const unknown = new Client();
+    await unknown.csrf();
+    const unknownSend = await unknown.request("/api/auth/otp/send", {
+      method: "POST",
+      body: { channel: "phone", target: unknownPhone, purpose: "login" },
+    });
+    assert.equal(unknownSend.status, 200);
+    assert.equal(unknownSend.data.demo, true);
+    const unknownVerify = await unknown.request("/api/auth/otp/verify", {
+      method: "POST",
+      body: { channel: "phone", target: unknownPhone, purpose: "login", code: String(unknownSend.data.demoCode) },
+    });
+    assert.equal(unknownVerify.status, 400);
+    assert.equal(unknownVerify.data.error, "That code is incorrect or expired.");
+    const stillOut = await unknown.request("/api/auth/me");
+    assert.equal(stillOut.status, 401);
+
+    const mail = new Client();
+    await mail.csrf();
+    const mailIdentity = await generateIdentity();
+    const mailSent = await mail.request("/api/auth/otp/send", {
+      method: "POST",
+      body: { channel: "email", target: `  ${email.toUpperCase()} `, purpose: "signup" },
+    });
+    assert.equal(mailSent.status, 200);
+    const mailCode = String(mailSent.data.demoCode);
+    const mailCreated = await mail.request("/api/auth/otp/verify", {
+      method: "POST",
+      body: {
+        channel: "email",
+        target: email,
+        purpose: "signup",
+        code: mailCode,
+        username: "otpmail",
+        displayName: "Otp Mail",
+        publicKey: mailIdentity.publicJwk,
+      },
+    });
+    assert.equal(mailCreated.status, 201, JSON.stringify(mailCreated.data));
+    assert.equal(mailCreated.data.email, email);
+    await mail.request("/api/auth/logout", { method: "POST", body: {} });
+    const mailLoginSent = await sendWhenReady(mail, { channel: "email", target: email, purpose: "login" });
+    assert.equal(mailLoginSent.status, 200, JSON.stringify(mailLoginSent.data));
+    const mailLogin = await mail.request("/api/auth/otp/verify", {
+      method: "POST",
+      body: { channel: "email", target: email, purpose: "login", code: String(mailLoginSent.data.demoCode) },
+    });
+    assert.equal(mailLogin.status, 200);
+    const me = await mail.request("/api/auth/me");
+    assert.equal((me.data.user as { username: string }).username, "otpmail");
+    assert.equal(me.data.email, email);
+
+    const passwordUser = await signup("otplink", "Otp Link");
+    const linkEmail = `link${Date.now().toString(36)}@example.com`;
+    const linkSent = await passwordUser.client.request("/api/auth/otp/send", {
+      method: "POST",
+      body: { channel: "email", target: linkEmail, purpose: "link" },
+    });
+    assert.equal(linkSent.status, 200, JSON.stringify(linkSent.data));
+    const linked = await passwordUser.client.request("/api/auth/otp/verify", {
+      method: "POST",
+      body: { channel: "email", target: linkEmail, purpose: "link", code: String(linkSent.data.demoCode) },
+    });
+    assert.equal(linked.status, 200, JSON.stringify(linked.data));
+    assert.equal(linked.data.email, linkEmail);
+    const linkedMe = await passwordUser.client.request("/api/auth/me");
+    assert.equal(linkedMe.data.email, linkEmail);
+    assert.equal((linkedMe.data.user as { username: string }).username, "otplink");
+  } finally {
+    console.info = originalInfo;
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
 test("login attempts are rate limited per username", async () => {
   resetRateLimits();
   process.env.AUTH_RATE_USER_MAX = "3";

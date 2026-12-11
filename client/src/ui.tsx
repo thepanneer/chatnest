@@ -8,6 +8,7 @@ import { EMOJI } from "./emoji";
 import { dayLabel, deliveryStatus, formatLastSeen, formatTime } from "./format";
 import { LockIcon, NestMark } from "./mark";
 import { ContactDialog, ProfileDialog } from "./profile";
+import { OtpAuth } from "./otp-auth";
 import { useChat, type Conv, type Msg } from "./store";
 
 export function App() {
@@ -37,6 +38,7 @@ export function App() {
 function AuthScreen() {
   const { state, store } = useChat();
   const [mode, setMode] = useState<"login" | "register">("login");
+  const [otp, setOtp] = useState(false);
   const [username, setUsername] = useState("");
   const [displayName, setDisplayName] = useState("");
   const [password, setPassword] = useState("");
@@ -89,6 +91,9 @@ function AuthScreen() {
             {state.theme === "dark" ? "Light" : "Dark"}
           </button>
         </div>
+        {otp ? (
+          <OtpAuth onUsePassword={() => { setOtp(false); store.clearAuth(); }} />
+        ) : (
         <form className="auth-card" onSubmit={submit}>
           <h2>{mode === "login" ? "Welcome back" : "Create your nest"}</h2>
           <p className="muted">
@@ -170,7 +175,11 @@ function AuthScreen() {
           >
             {mode === "login" ? "New here? Create a nest" : "Already have a nest? Log in"}
           </button>
+          <button type="button" className="text-button" data-testid="otp-open" onClick={() => setOtp(true)}>
+            Use phone or email
+          </button>
         </form>
+        )}
       </section>
     </main>
   );

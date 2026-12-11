@@ -72,7 +72,17 @@ type Executor = {
 const executors = new WeakMap<DB, Executor>();
 const txContext = new AsyncLocalStorage<{ db: DB; executor: Executor }>();
 
-const NUMERIC_KEYS = new Set(["created_at", "updated_at", "last_seen", "expires_at", "joined_at", "seq", "n"]);
+const NUMERIC_KEYS = new Set([
+  "created_at",
+  "updated_at",
+  "last_seen",
+  "expires_at",
+  "joined_at",
+  "seq",
+  "n",
+  "attempts",
+  "consumed_at",
+]);
 
 function normalizeRow<T>(row: T): T {
   if (!row || typeof row !== "object") return row;
@@ -413,6 +423,7 @@ function migrateSqlite(database: Database.Database): void {
   const version = database.pragma("user_version", { simple: true }) as number;
   if (version >= 1) {
     ensureAvatarTableSqlite(database);
+    ensureOtpSchemaSqlite(database);
     return;
   }
   database.exec(`
@@ -476,6 +487,30 @@ function migrateSqlite(database: Database.Database): void {
   `);
   database.pragma("user_version = 1");
   ensureAvatarTableSqlite(database);
+  ensureOtpSchemaSqlite(database);
+}
+
+function ensureOtpSchemaSqlite(database: Database.Database): void {
+  const columns = database.prepare("PRAGMA table_info(users)").all() as { name: string }[];
+  const names = new Set(columns.map((column) => column.name));
+  if (!names.has("phone_e164")) database.exec("ALTER TABLE users ADD COLUMN phone_e164 TEXT");
+  if (!names.has("email")) database.exec("ALTER TABLE users ADD COLUMN email TEXT");
+  database.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_users_phone ON users(phone_e164) WHERE phone_e164 IS NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users(email) WHERE email IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS otp_challenges (
+      id TEXT PRIMARY KEY,
+      channel TEXT NOT NULL CHECK (channel IN ('phone', 'email')),
+      target TEXT NOT NULL,
+      code_hash TEXT NOT NULL,
+      purpose TEXT NOT NULL CHECK (purpose IN ('signup', 'login', 'link')),
+      attempts INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL,
+      created_at INTEGER NOT NULL,
+      consumed_at INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_otp_target ON otp_challenges(channel, target, created_at);
+  `);
 }
 
 function ensureAvatarTableSqlite(database: Database.Database): void {
@@ -547,6 +582,22 @@ const POSTGRES_SCHEMA = [
       bytes BYTEA NOT NULL,
       updated_at BIGINT NOT NULL
     )`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS phone_e164 TEXT`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_users_phone ON users (phone_e164) WHERE phone_e164 IS NOT NULL`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users (email) WHERE email IS NOT NULL`,
+  `CREATE TABLE IF NOT EXISTS otp_challenges (
+      id TEXT PRIMARY KEY,
+      channel TEXT NOT NULL CHECK (channel IN ('phone', 'email')),
+      target TEXT NOT NULL,
+      code_hash TEXT NOT NULL,
+      purpose TEXT NOT NULL CHECK (purpose IN ('signup', 'login', 'link')),
+      attempts INTEGER NOT NULL,
+      expires_at BIGINT NOT NULL,
+      created_at BIGINT NOT NULL,
+      consumed_at BIGINT
+    )`,
+  `CREATE INDEX IF NOT EXISTS idx_otp_target ON otp_challenges(channel, target, created_at)`,
 ];
 
 async function migratePostgres(db: DB): Promise<void> {
@@ -557,14 +608,32 @@ const PUBLIC_USER = "id, username, display_name, public_key_jwk, last_seen, crea
 
 export async function createUser(
   db: DB,
-  input: { id: string; username: string; displayName: string; passwordHash: string; publicKeyJson: string; createdAt: number },
+  input: {
+    id: string;
+    username: string;
+    displayName: string;
+    passwordHash: string;
+    publicKeyJson: string;
+    createdAt: number;
+    phone?: string | null;
+    email?: string | null;
+  },
 ): Promise<UserRow | null> {
   try {
     await run(
       db,
-      `INSERT INTO users (id, username, display_name, password_hash, public_key_jwk, created_at, last_seen)
-       VALUES (?, ?, ?, ?, ?, ?, NULL)`,
-      [input.id, input.username, input.displayName, input.passwordHash, input.publicKeyJson, input.createdAt],
+      `INSERT INTO users (id, username, display_name, password_hash, public_key_jwk, created_at, last_seen, phone_e164, email)
+       VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+      [
+        input.id,
+        input.username,
+        input.displayName,
+        input.passwordHash,
+        input.publicKeyJson,
+        input.createdAt,
+        input.phone ?? null,
+        input.email ?? null,
+      ],
     );
   } catch (error) {
     if (isUniqueViolation(error)) return null;
@@ -937,6 +1006,118 @@ export async function deleteAvatar(db: DB, userId: string): Promise<void> {
   await run(db, "DELETE FROM avatars WHERE user_id = ?", [userId]);
 }
 
+export type AccountContact = { phone: string | null; email: string | null };
+
+export async function getAccountContact(db: DB, userId: string): Promise<AccountContact> {
+  const row = await get<{ phone_e164: string | null; email: string | null }>(
+    db,
+    "SELECT phone_e164, email FROM users WHERE id = ?",
+    [userId],
+  );
+  return { phone: row?.phone_e164 ?? null, email: row?.email ?? null };
+}
+
+export async function getUserByPhone(db: DB, phone: string): Promise<UserRow | null> {
+  return (await get<UserRow>(db, `SELECT ${PUBLIC_USER} FROM users WHERE phone_e164 = ?`, [phone])) ?? null;
+}
+
+export async function getUserByEmail(db: DB, email: string): Promise<UserRow | null> {
+  return (await get<UserRow>(db, `SELECT ${PUBLIC_USER} FROM users WHERE email = ?`, [email])) ?? null;
+}
+
+export async function userIdForContact(db: DB, channel: "phone" | "email", target: string): Promise<string | null> {
+  const column = channel === "phone" ? "phone_e164" : "email";
+  const row = await get<{ id: string }>(db, `SELECT id FROM users WHERE ${column} = ?`, [target]);
+  return row?.id ?? null;
+}
+
+export async function setUserContact(
+  db: DB,
+  userId: string,
+  channel: "phone" | "email",
+  target: string,
+): Promise<"ok" | "taken"> {
+  const column = channel === "phone" ? "phone_e164" : "email";
+  try {
+    await run(db, `UPDATE users SET ${column} = ? WHERE id = ?`, [target, userId]);
+    return "ok";
+  } catch (error) {
+    if (isUniqueViolation(error)) return "taken";
+    throw error;
+  }
+}
+
+export type OtpChallengeRow = {
+  id: string;
+  channel: "phone" | "email";
+  target: string;
+  code_hash: string;
+  purpose: "signup" | "login" | "link";
+  attempts: number;
+  expires_at: number;
+  created_at: number;
+  consumed_at: number | null;
+};
+
+export async function latestOtp(db: DB, channel: string, target: string): Promise<OtpChallengeRow | null> {
+  return (
+    (await get<OtpChallengeRow>(
+      db,
+      "SELECT * FROM otp_challenges WHERE channel = ? AND target = ? ORDER BY created_at DESC LIMIT 1",
+      [channel, target],
+    )) ?? null
+  );
+}
+
+export async function activeOtp(
+  db: DB,
+  channel: string,
+  target: string,
+  purpose: string,
+): Promise<OtpChallengeRow | null> {
+  return (
+    (await get<OtpChallengeRow>(
+      db,
+      `SELECT * FROM otp_challenges
+       WHERE channel = ? AND target = ? AND purpose = ? AND consumed_at IS NULL
+       ORDER BY created_at DESC LIMIT 1`,
+      [channel, target, purpose],
+    )) ?? null
+  );
+}
+
+export async function insertOtp(
+  db: DB,
+  input: { id: string; channel: string; target: string; codeHash: string; purpose: string; expiresAt: number; createdAt: number },
+): Promise<void> {
+  await run(db, "UPDATE otp_challenges SET consumed_at = ? WHERE channel = ? AND target = ? AND consumed_at IS NULL", [
+    input.createdAt,
+    input.channel,
+    input.target,
+  ]);
+  await run(
+    db,
+    `INSERT INTO otp_challenges (id, channel, target, code_hash, purpose, attempts, expires_at, created_at, consumed_at)
+     VALUES (?, ?, ?, ?, ?, 0, ?, ?, NULL)`,
+    [input.id, input.channel, input.target, input.codeHash, input.purpose, input.expiresAt, input.createdAt],
+  );
+}
+
+export async function consumeOtp(db: DB, id: string, now: number): Promise<void> {
+  await run(db, "UPDATE otp_challenges SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL", [now, id]);
+}
+
+export async function bumpOtpAttempts(db: DB, id: string): Promise<number> {
+  const row = await get<{ attempts: number }>(
+    db,
+    "UPDATE otp_challenges SET attempts = attempts + 1 WHERE id = ? RETURNING attempts",
+    [id],
+  );
+  return Number(row?.attempts ?? OTP_ATTEMPT_FALLBACK);
+}
+
+const OTP_ATTEMPT_FALLBACK = 5;
+
 export async function clearAllData(db: DB): Promise<void> {
   if (db.kind === "postgres") {
     const row = await get<{ current_database: string }>(db, "SELECT current_database() AS current_database");
@@ -944,12 +1125,16 @@ export async function clearAllData(db: DB): Promise<void> {
     if (!name.toLowerCase().includes("test")) {
       throw new Error(`Refusing to erase Postgres database "${name}". The database name must contain "test".`);
     }
-    await run(db, "TRUNCATE avatars, receipts, messages, members, conversations, sessions, users RESTART IDENTITY CASCADE");
+    await run(
+      db,
+      "TRUNCATE otp_challenges, avatars, receipts, messages, members, conversations, sessions, users RESTART IDENTITY CASCADE",
+    );
     await run(db, "SELECT setval('messages_seq', 1, false)");
     return;
   }
   await transaction(db, async () => {
     for (const sql of [
+      "DELETE FROM otp_challenges",
       "DELETE FROM avatars",
       "DELETE FROM receipts",
       "DELETE FROM messages",
@@ -965,13 +1150,14 @@ export async function clearAllData(db: DB): Promise<void> {
 
 export async function storedText(db: DB): Promise<string> {
   const queries = [
-    `SELECT coalesce(id, '') || coalesce(username, '') || coalesce(display_name, '') || coalesce(password_hash, '') || coalesce(public_key_jwk, '') AS t FROM users`,
+    `SELECT coalesce(id, '') || coalesce(username, '') || coalesce(display_name, '') || coalesce(password_hash, '') || coalesce(public_key_jwk, '') || coalesce(phone_e164, '') || coalesce(email, '') AS t FROM users`,
     `SELECT coalesce(id, '') || coalesce(user_id, '') AS t FROM sessions`,
     `SELECT coalesce(id, '') || coalesce(type, '') || coalesce(name, '') || coalesce(direct_key, '') || coalesce(created_by, '') AS t FROM conversations`,
     `SELECT coalesce(conversation_id, '') || coalesce(user_id, '') || coalesce(role, '') AS t FROM members`,
     `SELECT coalesce(id, '') || coalesce(conversation_id, '') || coalesce(sender_id, '') || coalesce(ciphertext, '') || coalesce(iv, '') || coalesce(envelopes, '') AS t FROM messages`,
     `SELECT coalesce(message_id, '') || coalesce(user_id, '') || coalesce(status, '') AS t FROM receipts`,
     `SELECT coalesce(user_id, '') || coalesce(content_type, '') AS t FROM avatars`,
+    `SELECT coalesce(id, '') || coalesce(channel, '') || coalesce(target, '') || coalesce(code_hash, '') || coalesce(purpose, '') AS t FROM otp_challenges`,
   ];
   const parts: string[] = [];
   for (const sql of queries) {

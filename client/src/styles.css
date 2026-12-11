@@ -55,7 +55,7 @@ body {
     radial-gradient(900px 420px at -10% -10%, rgba(201, 133, 42, 0.18), transparent 50%),
     var(--bg);
 }
-button, input, textarea { font: inherit; color: inherit; }
+button, input, textarea, select { font: inherit; color: inherit; }
 button { cursor: pointer; }
 :focus-visible { outline: 2px solid var(--honey); outline-offset: 2px; }
 ::selection { background: var(--honey-soft); }
@@ -125,7 +125,7 @@ button { cursor: pointer; }
 }
 .auth-card h2 { font-family: var(--display); margin: 0; font-size: 2rem; }
 .auth-card label, .modal label { display: flex; flex-direction: column; gap: 6px; font-size: 0.86rem; font-weight: 600; }
-input, textarea {
+input, textarea, select {
   background: var(--sidebar);
   border: 1px solid var(--line);
   border-radius: 14px;
@@ -324,6 +324,36 @@ textarea { resize: none; min-height: 46px; max-height: 120px; }
 .call-go { background: var(--pine); color: #102117; }
 .call-end { background: var(--danger); color: #fffaf3; }
 audio[data-testid="call-audio"] { display: none; }
+.channel-toggle { display: flex; gap: 8px; }
+.channel-toggle button {
+  flex: 1;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: transparent;
+  padding: 8px 10px;
+}
+.channel-toggle button[aria-pressed="true"] { background: var(--pine-soft); border-color: var(--pine); }
+.phone-row { display: grid; grid-template-columns: minmax(128px, 0.9fr) minmax(0, 1.2fr); gap: 8px; }
+.phone-row select, .phone-row input { width: 100%; }
+.otp-boxes { display: flex; gap: 8px; justify-content: center; }
+.otp-boxes input {
+  width: 44px;
+  height: 52px;
+  text-align: center;
+  font-size: 1.35rem;
+  padding: 0;
+}
+.demo-banner {
+  background: var(--honey-soft);
+  border-radius: 14px;
+  padding: 10px 12px;
+  font-size: 0.88rem;
+  line-height: 1.4;
+}
+.demo-banner strong { letter-spacing: 0.18em; font-variant-numeric: tabular-nums; }
+.contact-lines { display: flex; flex-direction: column; align-items: center; gap: 2px; }
+.contact-lines p { margin: 0; }
+.link-otp { width: 100%; display: flex; flex-direction: column; gap: 10px; }
 
 .thread-pane { background: var(--panel); }
 .thread {
@@ -510,6 +540,8 @@ mark { background: var(--honey-soft); color: inherit; border-radius: 4px; paddin
   .shell[data-pane="chat"] .list-pane { display: none; }
   .back { display: inline-flex; }
   .bubble { max-width: 86%; }
+  .phone-row { grid-template-columns: 1fr; }
+  .otp-boxes input { width: 40px; height: 48px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
