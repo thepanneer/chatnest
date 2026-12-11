@@ -14,6 +14,21 @@ export function initials(name: string): string {
   return letters || "?";
 }
 
+export function formatDuration(totalSeconds: number): string {
+  const seconds = Math.max(0, Math.min(86_400, Math.floor(totalSeconds)));
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  const remain = seconds % 60;
+  if (hours > 0) return `${hours}:${String(minutes).padStart(2, "0")}:${String(remain).padStart(2, "0")}`;
+  return `${minutes}:${String(remain).padStart(2, "0")}`;
+}
+
+/** Plaintext of an encrypted call-log message. Missed, declined, and cancelled calls share one line. */
+export function callLogText(outcome: "completed" | "missed", durationSec: number): string {
+  if (outcome !== "completed") return "Missed call";
+  return `Voice call, ${formatDuration(durationSec)}`;
+}
+
 export function formatTime(timestamp: number): string {
   return new Date(timestamp).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 }

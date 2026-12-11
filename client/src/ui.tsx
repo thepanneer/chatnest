@@ -2,9 +2,12 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { keyFingerprint, safetyNumber } from "@shared/crypto";
 import type { UserSearchHit } from "@shared/types";
 import { api } from "./api";
+import { UserAvatar } from "./avatar-view";
+import { CallProvider, useCall } from "./calls";
 import { EMOJI } from "./emoji";
-import { colorFor, dayLabel, deliveryStatus, formatLastSeen, formatTime, initials } from "./format";
+import { dayLabel, deliveryStatus, formatLastSeen, formatTime } from "./format";
 import { LockIcon, NestMark } from "./mark";
+import { ContactDialog, ProfileDialog } from "./profile";
 import { useChat, type Conv, type Msg } from "./store";
 
 export function App() {
@@ -206,18 +209,20 @@ function KeyGate() {
 function Shell() {
   const { state, store } = useChat();
   return (
-    <div className="shell" data-testid="app-ready" data-pane={state.mobilePane} data-connected={state.connected ? "true" : "false"} data-theme={state.theme}>
-      <Sidebar />
-      <Thread />
-      {state.notice && (
-        <div className="toast" role="status" data-testid="notice">
-          <span>{state.notice}</span>
-          <button type="button" onClick={() => store.dismissNotice()} aria-label="Dismiss notice">
-            Close
-          </button>
-        </div>
-      )}
-    </div>
+    <CallProvider>
+      <div className="shell" data-testid="app-ready" data-pane={state.mobilePane} data-connected={state.connected ? "true" : "false"} data-theme={state.theme}>
+        <Sidebar />
+        <Thread />
+        {state.notice && (
+          <div className="toast" role="status" data-testid="notice">
+            <span>{state.notice}</span>
+            <button type="button" onClick={() => store.dismissNotice()} aria-label="Dismiss notice">
+              Close
+            </button>
+          </div>
+        )}
+      </div>
+    </CallProvider>
   );
 }
 
@@ -226,6 +231,7 @@ function Sidebar() {
   const [query, setQuery] = useState("");
   const [people, setPeople] = useState<UserSearchHit[]>([]);
   const [groupOpen, setGroupOpen] = useState(false);
+  const [profileOpen, setProfileOpen] = useState(false);
   const me = state.me!;
 
   useEffect(() => {
@@ -236,11 +242,14 @@ function Sidebar() {
         return;
       }
       void api<{ users: UserSearchHit[] }>(`/api/users/search?q=${encodeURIComponent(cleaned)}`)
-        .then((result) => setPeople(result.users))
+        .then((result) => {
+          store.rememberAvatars(result.users);
+          setPeople(result.users);
+        })
         .catch(() => setPeople([]));
     }, 180);
     return () => window.clearTimeout(handle);
-  }, [query]);
+  }, [query, store]);
 
   const chats = state.conversations.filter((conv) => {
     if (!query.trim()) return true;
@@ -258,6 +267,9 @@ function Sidebar() {
           </div>
         </div>
         <div className="header-actions">
+          <button type="button" className="icon-button profile-button" data-testid="profile-button" onClick={() => setProfileOpen(true)} aria-label="Profile">
+            <UserAvatar userId={me.id} name={me.displayName} avatarUpdatedAt={state.avatarRev[me.id] ?? null} size={28} />
+          </button>
           <button type="button" className="icon-button" data-testid="theme-toggle" onClick={() => store.toggleTheme()} aria-label="Toggle color theme">
             {state.theme === "dark" ? "Light" : "Dark"}
           </button>
@@ -299,7 +311,7 @@ function Sidebar() {
               void store.startDirect(person.username);
             }}
           >
-            <Avatar name={person.displayName} />
+            <UserAvatar userId={person.id} name={person.displayName} avatarUpdatedAt={person.avatarUpdatedAt} />
             <span>
               <strong>{person.displayName}</strong>
               <small>@{person.username}</small>
@@ -323,7 +335,12 @@ function Sidebar() {
               aria-current={active ? "true" : undefined}
               onClick={() => void store.openConversation(conv.id)}
             >
-              <Avatar name={title} online={conv.type === "direct" ? peerOf(conv, me.id)?.online : false} />
+              <UserAvatar
+                userId={conv.type === "direct" ? peerOf(conv, me.id)?.id : null}
+                name={title}
+                avatarUpdatedAt={conv.type === "direct" ? peerOf(conv, me.id)?.avatarUpdatedAt : null}
+                online={conv.type === "direct" ? peerOf(conv, me.id)?.online : false}
+              />
               <span className="chat-copy">
                 <span className="chat-top">
                   <strong>{title}</strong>
@@ -347,17 +364,20 @@ function Sidebar() {
         })}
       </div>
       {groupOpen && <GroupDialog onClose={() => setGroupOpen(false)} />}
+      {profileOpen && <ProfileDialog onClose={() => setProfileOpen(false)} />}
     </aside>
   );
 }
 
 function Thread() {
   const { state, store } = useChat();
+  const { startCall, phase } = useCall();
   const me = state.me!;
   const conv = state.conversations.find((item) => item.id === state.activeId) || null;
   const bottomRef = useRef<HTMLDivElement>(null);
   const scrollerRef = useRef<HTMLDivElement>(null);
   const [safetyOpen, setSafetyOpen] = useState(false);
+  const [contactOpen, setContactOpen] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [search, setSearch] = useState("");
@@ -382,6 +402,7 @@ function Thread() {
     setSearch("");
     setSearchOpen(false);
     setSafetyOpen(false);
+    setContactOpen(false);
     setInfoOpen(false);
     stickRef.current = true;
   }, [conv?.id]);
@@ -404,8 +425,19 @@ function Thread() {
             <button type="button" className="back" data-testid="back" onClick={() => store.showList()}>
               Chats
             </button>
-            <button type="button" className="who" onClick={() => (conv.type === "group" ? setInfoOpen(true) : setSafetyOpen(true))}>
-              <Avatar name={chatTitle(conv, me.id)} online={conv.type === "direct" ? peerOf(conv, me.id)?.online : false} size={40} />
+            <button
+              type="button"
+              className="who"
+              data-testid={conv.type === "direct" ? "open-contact" : "open-group"}
+              onClick={() => (conv.type === "group" ? setInfoOpen(true) : setContactOpen(true))}
+            >
+              <UserAvatar
+                userId={conv.type === "direct" ? peerOf(conv, me.id)?.id : null}
+                name={chatTitle(conv, me.id)}
+                avatarUpdatedAt={conv.type === "direct" ? peerOf(conv, me.id)?.avatarUpdatedAt : null}
+                online={conv.type === "direct" ? peerOf(conv, me.id)?.online : false}
+                size={40}
+              />
               <span>
                 <strong>{chatTitle(conv, me.id)}</strong>
                 <small data-testid={typingNames.length ? "typing-indicator" : "presence-status"}>
@@ -414,6 +446,18 @@ function Thread() {
               </span>
             </button>
             <div className="header-actions">
+              {conv.type === "direct" && (
+                <button
+                  type="button"
+                  className="icon-button"
+                  data-testid="call-button"
+                  aria-label="Voice call"
+                  disabled={phase !== "idle"}
+                  onClick={() => startCall(conv.id)}
+                >
+                  Call
+                </button>
+              )}
               {conv.type === "group" && (
                 <button type="button" className="icon-button" data-testid="group-info-button" onClick={() => setInfoOpen(true)}>
                   People
@@ -465,6 +509,16 @@ function Thread() {
             {visible.map((message, index) => {
               const previous = visible[index - 1];
               const showDay = !previous || dayLabel(previous.createdAt) !== dayLabel(message.createdAt);
+              if (message.type === "call") {
+                return (
+                  <div key={message.id}>
+                    {showDay && <div className="day-chip">{dayLabel(message.createdAt)}</div>}
+                    <p className="call-log" data-testid="call-log">
+                      {message.text}
+                    </p>
+                  </div>
+                );
+              }
               return (
                 <div key={message.id}>
                   {showDay && <div className="day-chip">{dayLabel(message.createdAt)}</div>}
@@ -475,6 +529,7 @@ function Thread() {
             <div ref={bottomRef} />
           </div>
           <Composer />
+          {contactOpen && conv.type === "direct" && <ContactDialog conv={conv} onClose={() => setContactOpen(false)} />}
           {safetyOpen && <SafetyDialog conv={conv} onClose={() => setSafetyOpen(false)} />}
           {infoOpen && conv.type === "group" && (
             <GroupInfoDialog
@@ -498,6 +553,9 @@ function MessageBubble({ message, conv, mine, query }: { message: Msg; conv: Con
   const status = mine ? deliveryStatus(message, state.me!.id, conv.members.map((member) => member.id)) : "incoming";
   return (
     <article className={mine ? "msg out" : "msg in"} data-testid="message" data-outgoing={mine ? "true" : "false"} data-status={status}>
+      {!mine && conv.type === "group" && (
+        <UserAvatar userId={sender?.id} name={sender?.displayName || "Member"} avatarUpdatedAt={sender?.avatarUpdatedAt ?? null} size={28} />
+      )}
       <div className={message.failedDecrypt ? "bubble failed" : "bubble"}>
         {!mine && conv.type === "group" && <p className="sender">{sender?.displayName || "Member"}</p>}
         {message.type === "image" && message.imageUrl && (
@@ -828,11 +886,14 @@ function GroupDialog({ onClose }: { onClose: () => void }) {
         return;
       }
       void api<{ users: UserSearchHit[] }>(`/api/users/search?q=${encodeURIComponent(cleaned)}`)
-        .then((result) => setPeople(result.users))
+        .then((result) => {
+          store.rememberAvatars(result.users);
+          setPeople(result.users);
+        })
         .catch(() => setPeople([]));
     }, 180);
     return () => window.clearTimeout(handle);
-  }, [query]);
+  }, [query, store]);
 
   async function create() {
     setError(null);
@@ -887,6 +948,7 @@ function GroupDialog({ onClose }: { onClose: () => void }) {
                   setPicked(selected ? picked.filter((item) => item.id !== person.id) : [...picked, person])
                 }
               >
+                <UserAvatar userId={person.id} name={person.displayName} avatarUpdatedAt={person.avatarUpdatedAt} size={22} />
                 {selected ? "Added" : "Add"} {person.displayName} @{person.username}
               </button>
             );
@@ -917,7 +979,10 @@ function GroupInfoDialog({ conv, onClose, onVerify }: { conv: Conv; onClose: () 
         return;
       }
       void api<{ users: UserSearchHit[] }>(`/api/users/search?q=${encodeURIComponent(cleaned)}`)
-        .then((result) => setPeople(result.users.filter((person) => !conv.members.some((member) => member.id === person.id))))
+        .then((result) => {
+          store.rememberAvatars(result.users);
+          setPeople(result.users.filter((person) => !conv.members.some((member) => member.id === person.id)));
+        })
         .catch(() => setPeople([]));
     }, 180);
     return () => window.clearTimeout(handle);
@@ -935,7 +1000,7 @@ function GroupInfoDialog({ conv, onClose, onVerify }: { conv: Conv; onClose: () 
         <ul className="member-list">
           {conv.members.map((member) => (
             <li key={member.id}>
-              <Avatar name={member.displayName} online={member.online} size={36} />
+              <UserAvatar userId={member.id} name={member.displayName} avatarUpdatedAt={member.avatarUpdatedAt} online={member.online} size={36} />
               <span>
                 <strong>{member.displayName}</strong>
                 <small>
@@ -970,6 +1035,7 @@ function GroupInfoDialog({ conv, onClose, onVerify }: { conv: Conv; onClose: () 
                       .catch((err: Error) => setError(err.message));
                   }}
                 >
+                  <UserAvatar userId={person.id} name={person.displayName} avatarUpdatedAt={person.avatarUpdatedAt} size={22} />
                   Add {person.displayName}
                 </button>
               ))}
@@ -982,15 +1048,6 @@ function GroupInfoDialog({ conv, onClose, onVerify }: { conv: Conv; onClose: () 
         </button>
       </div>
     </div>
-  );
-}
-
-function Avatar({ name, online = false, size = 46 }: { name: string; online?: boolean; size?: number }) {
-  return (
-    <span className="avatar" style={{ width: size, height: size, background: colorFor(name) }} data-online={online ? "true" : "false"}>
-      {initials(name)}
-      {online && <i className="presence-dot" />}
-    </span>
   );
 }
 

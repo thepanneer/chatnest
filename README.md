@@ -27,7 +27,7 @@ Sign up in two different browser profiles (or one normal window and one private 
 
 ### Database
 
-Without `DATABASE_URL`, ChatNest stores everything in SQLite at `$DATA_DIR/chatnest.sqlite` (default `data/chatnest.sqlite`). That file holds users, password hashes, sessions, public keys, conversations, members, ciphertext, wrapped keys, and receipts. CSRF tokens are not stored. They are a double-submit cookie (`cn_csrf` plus the `X-CSRF-Token` header).
+Without `DATABASE_URL`, ChatNest stores everything in SQLite at `$DATA_DIR/chatnest.sqlite` (default `data/chatnest.sqlite`). That file holds users, password hashes, sessions, public keys, conversations, members, ciphertext, wrapped keys, receipts, and profile photos. CSRF tokens are not stored. They are a double-submit cookie (`cn_csrf` plus the `X-CSRF-Token` header).
 
 Set `DATABASE_URL` to use Postgres for all of that persisted data. The schema is created on startup with idempotent `CREATE TABLE IF NOT EXISTS` statements. Leave `DATABASE_URL` unset for local development and the default `npm test` run; those keep using SQLite. When `DATABASE_URL` is set, the server and `npm test` use that database instead, and `DATA_DIR` is not used for storage. The flow test erases Postgres rows only when the database name contains `test`.
 
@@ -103,6 +103,7 @@ Required and common variables:
 | `PUBLIC_ORIGIN` | Public origin, for example `https://chat.example.com`. Required when the proxy rewrites `Host` to an internal address. Socket.IO rejects every other `Origin` |
 | `COOKIE_SECURE` | Unset: Secure when the request is HTTPS. `1` forces it. `0` keeps cookies usable on plain HTTP |
 | `BCRYPT_ROUNDS` | Default `12` |
+| `ICE_SERVERS` | JSON array of RTCIceServer objects for 1:1 voice calls. Unset uses `stun:stun.l.google.com:19302` and `stun:stun1.l.google.com:19302`. Add a TURN URL, username, and credential when callers are on networks that block direct UDP |
 
 There is no session secret and no JWT signing key. Session ids are random 256-bit tokens stored in Postgres or SQLite. Protect that database: it holds password hashes, the social graph, session tokens, and ciphertext.
 
@@ -117,6 +118,8 @@ Rate limits default to 8 login attempts per username and 40 per IP each 15 minut
 - Create a group, name it, and add members (the creator is the admin).
 - Send and receive text in real time over Socket.IO, with a typing indicator, online / last seen, and sent / delivered / read ticks.
 - Send a PNG, JPEG, GIF, or WebP under 900 KB. The file is encrypted the same way as text.
+- Place a 1:1 voice call from a direct chat. The audio is encrypted by WebRTC (DTLS-SRTP). ChatNest only relays the signaling.
+- Set a profile photo. It is cropped to a square in the browser and stored in the database.
 - Insert emoji, see timestamps, unread counts, and a chat list ordered by the latest message.
 - Search the messages currently loaded in a chat. The server cannot search them, because it cannot read them.
 - Switch between light and dark, and use the layout on a phone-width window.
@@ -137,12 +140,12 @@ Browser A                         Browser B
 ```
 
 - `shared/crypto.ts` is the protocol used by the browser and the tests.
-- `server/` is Express, Socket.IO, and the database (`pg` when `DATABASE_URL` is set, otherwise `better-sqlite3`). It checks membership, size, and shape. It does not decrypt.
+- `server/` is Express, Socket.IO, and the database (`pg` when `DATABASE_URL` is set, otherwise `better-sqlite3`). It checks membership, size, and shape. It does not decrypt messages. It does store profile photos, which are not message contents.
 - `client/` is React and Vite. The dev server proxies `/api` and `/socket.io` to the API so the app is one origin.
 
-HTTP is used for accounts, the chat list, and history. The socket is used for live messages, typing, presence, and read receipts. State-changing HTTP requests need a double-submit CSRF token (`cn_csrf` cookie plus `X-CSRF-Token`). Socket handshakes must come from the same host as the page and must present the session cookie.
+HTTP is used for accounts, the chat list, history, profile photos, and the ICE server list. The socket is used for live messages, typing, presence, read receipts, avatar updates, and WebRTC signaling. State-changing HTTP requests need a double-submit CSRF token (`cn_csrf` cookie plus `X-CSRF-Token`). Socket handshakes must come from the same host as the page and must present the session cookie.
 
-Auth routes are rate limited per IP and per username. Sends are rate limited per user. Inputs are checked with zod. Security headers come from Helmet, and the production build adds a Content-Security-Policy. API responses are `Cache-Control: no-store`.
+Auth routes are rate limited per IP and per username. Sends are rate limited per user. Inputs are checked with zod. Security headers come from Helmet. The production build adds a Content-Security-Policy that allows same-origin media and `stun:` / `turn:` connections, and every response sends `Permissions-Policy: microphone=(self)`. API responses are `Cache-Control: no-store`, except profile photos, which are private and cacheable with an ETag.
 
 ## Encryption design
 
@@ -158,6 +161,10 @@ Each account generates a P-256 ECDH key pair in the browser with Web Crypto.
 - Replayed ciphertext is dropped when its inner nonce was already seen. The browser remembers the last 5000 nonces.
 
 Images are the same JSON payload, with the file bytes base64-encoded inside it, then encrypted. After decryption the client checks the magic bytes and will only render PNG, JPEG, GIF, or WebP.
+
+A finished, declined, cancelled, or unanswered voice call is written into the chat as one more encrypted message (`type: "call"`). The plaintext is `Voice call, 2:13` or `Missed call`. The server stores that ciphertext the same way as any other message and does not keep a separate call log. The caller encrypts it when the call ends. If the caller's socket is already gone, the other person encrypts it instead. The audio is not in that message. WebRTC encrypts the media with DTLS-SRTP, and ChatNest does not relay or record it. Signaling (offer, answer, ICE, hangup, decline, busy) is relayed on the existing Socket.IO connection, and only between the two members of a direct chat. The server uses the authenticated socket user as the sender and ignores any user id in the payload.
+
+Profile photos are not encrypted. They are ordinary images: the browser center-crops and scales them to 256×256 WebP or JPEG, and the server checks the type, a 200 KB limit, and the magic bytes before storing the bytes in Postgres (`bytea`) or SQLite (`BLOB`). `GET /api/users/:id/avatar` requires a session, sets `X-Content-Type-Options: nosniff`, and sends an ETag. Any logged-in user who knows the id can fetch the photo. Upload and delete need the CSRF token. A change is pushed to contacts over Socket.IO.
 
 ### What the server can and cannot do
 
@@ -177,11 +184,13 @@ This is not Signal. Be honest about that if you deploy it.
 - **Availability is the server's to give or take.** Rate limits are in-memory and apply to a single Node process. Password hashing is bcrypt, which truncates at 72 bytes; longer passwords are rejected instead of silently shortened.
 - **Search only covers messages the browser has decrypted** (the latest page, plus anything you load with "Load older"). The server cannot build a search index.
 - **Read receipts and presence** are visible to the other participants. Delivered means a logged-in client acknowledged the ciphertext. Read means that client had the chat open and the page was visible.
+- **Voice calls are 1:1 and audio only.** There is no group call and no video. The default ICE servers are public STUN. A symmetric NAT or a network that blocks peer-to-peer UDP will not connect until `ICE_SERVERS` includes a TURN server. The ring times out after about 30 seconds. One person can be in one call at a time. If both sides disconnect before either device can send the encrypted call-log message, the chat may not show a line for that call. The speaker button uses `setSinkId` when the browser allows it; otherwise playback stays on the default output.
+- **Profile photos are visible metadata.** They live in the database because the disk on a host such as Render is ephemeral. They are not end-to-end encrypted.
 
 ## Tests
 
-`npm test` checks key agreement, tampering, binding, group wrap (including the sender decrypting their own message), swapped envelopes, safety numbers, image sniffing, auth cookies, CSRF, rate limits, and a live ciphertext relay. The flow test reads the SQLite files, or the Postgres rows when `DATABASE_URL` names a database whose name contains `test`, and asserts that a known plaintext and password are absent.
+`npm test` checks key agreement, tampering, binding, group wrap (including the sender decrypting their own message), swapped envelopes, safety numbers, image sniffing, call-log encryption, auth cookies, CSRF, rate limits, avatar upload rules, call signaling membership, and a live ciphertext relay. The flow test reads the SQLite files, or the Postgres rows when `DATABASE_URL` names a database whose name contains `test`, and asserts that a known plaintext and password are absent.
 
-`npm run test:e2e` installs nothing extra if Google Chrome is already on `PATH`. It signs up three users in separate browser contexts, exchanges a text and an image with typing and read ticks, compares safety numbers, creates a three-person group, reloads to prove the IndexedDB key still decrypts, and checks the phone-width layout and dark theme.
+`npm run test:e2e` installs nothing extra if Google Chrome is already on `PATH`. It signs up three users in separate browser contexts, exchanges a text and an image with typing and read ticks, compares safety numbers, creates a three-person group, reloads to prove the IndexedDB key still decrypts, and checks the phone-width layout and dark theme. A second scenario uses fake microphone devices: one person sets a profile photo, the other sees it, and they place and accept a voice call until it connects.
 
 Screenshots from that run are written to `e2e/screenshots/` when you run it locally.

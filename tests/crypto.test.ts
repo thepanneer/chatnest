@@ -268,6 +268,50 @@ test("safety numbers are stable, order-independent, and key fingerprints group c
   assert.throws(() => canonicalPublicJwk({ ...alice.publicJwk, d: "abcd" }), /private/);
 });
 
+test("call logs round-trip inside the same encrypted envelope as text", async () => {
+  clearKeyCache();
+  const alice = await generateIdentity();
+  const bob = await generateIdentity();
+  const members: MemberKey[] = [
+    { id: aliceId, publicKey: alice.publicJwk },
+    { id: bobId, publicKey: bob.publicJwk },
+  ];
+  const payload: PlainPayload = {
+    v: 1,
+    type: "call",
+    callId: "a".repeat(32),
+    outcome: "completed",
+    durationSec: 133,
+    text: "Voice call, 2:13",
+    senderId: aliceId,
+    conversationId,
+    nonce: randomNonce(),
+  };
+  const sealed = await sealMessage({
+    type: "direct",
+    conversationId,
+    senderId: aliceId,
+    myPrivate: alice.privateKey,
+    myPublic: alice.publicJwk,
+    members,
+    payload,
+  });
+  const opened = await openMessage({
+    type: "direct",
+    conversationId,
+    senderId: aliceId,
+    myId: bobId,
+    myPrivate: bob.privateKey,
+    myPublic: bob.publicJwk,
+    members,
+    iv: sealed.iv,
+    ciphertext: sealed.ciphertext,
+    envelopes: sealed.envelopes,
+  });
+  assert.equal(opened.type === "call" && opened.text, "Voice call, 2:13");
+  assert.equal(JSON.stringify(sealed).includes("Voice call"), false);
+});
+
 test("image bytes are recognized only for the formats the client will render", () => {
   assert.equal(sniffImage(Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])), "image/png");
   assert.equal(sniffImage(Uint8Array.from([0xff, 0xd8, 0xff, 0xdb])), "image/jpeg");

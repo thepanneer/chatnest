@@ -42,7 +42,20 @@ export type ImagePayload = {
   nonce: string;
 };
 
-export type PlainPayload = TextPayload | ImagePayload;
+/** Call log written into the chat. The audio itself is not in this payload. */
+export type CallPayload = {
+  v: 1;
+  type: "call";
+  callId: string;
+  outcome: "completed" | "missed";
+  durationSec: number;
+  text: string;
+  senderId: string;
+  conversationId: string;
+  nonce: string;
+};
+
+export type PlainPayload = TextPayload | ImagePayload | CallPayload;
 
 export type MemberKey = {
   id: string;
@@ -268,6 +281,26 @@ export function decodePayload(bytes: Uint8Array): PlainPayload {
       mime: value.mime,
       data: value.data,
       caption: value.caption,
+      senderId: value.senderId,
+      conversationId: value.conversationId,
+      nonce: value.nonce,
+    };
+  }
+  if (value.type === "call") {
+    const call = value as Partial<CallPayload>;
+    if (typeof call.callId !== "string" || !/^[a-f0-9]{32}$/.test(call.callId)) throw new Error("Invalid message");
+    if (call.outcome !== "completed" && call.outcome !== "missed") throw new Error("Invalid message");
+    if (typeof call.durationSec !== "number" || !Number.isInteger(call.durationSec) || call.durationSec < 0 || call.durationSec > 86_400) {
+      throw new Error("Invalid message");
+    }
+    if (typeof call.text !== "string" || call.text.length === 0 || call.text.length > 80) throw new Error("Invalid message");
+    return {
+      v: 1,
+      type: "call",
+      callId: call.callId,
+      outcome: call.outcome,
+      durationSec: call.durationSec,
+      text: call.text,
       senderId: value.senderId,
       conversationId: value.conversationId,
       nonce: value.nonce,

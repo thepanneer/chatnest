@@ -2,7 +2,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import type { NextFunction, Request, Response } from "express";
 import bcrypt from "bcryptjs";
 import { z } from "zod";
-import { canonicalPublicJwk, type Envelope, type PublicJwk } from "../../shared/crypto.ts";
+import { canonicalPublicJwk, sniffImage, type Envelope, type PublicJwk } from "../../shared/crypto.ts";
 
 export class HttpError extends Error {
   status: number;
@@ -320,4 +320,24 @@ export function parseCipherBody(
 
 export function isId(value: unknown): value is string {
   return typeof value === "string" && /^[a-f0-9]{32}$/.test(value);
+}
+
+const AVATAR_MAX = 200 * 1024;
+const AVATAR_TYPES = ["image/png", "image/jpeg", "image/webp"] as const;
+export type AvatarMime = (typeof AVATAR_TYPES)[number];
+
+/** Profile photos are small raster images. GIF and anything that fails the magic-byte check are rejected. */
+export function parseAvatarUpload(body: unknown): { mime: AvatarMime; bytes: Buffer } {
+  if (!body || typeof body !== "object") throw new HttpError(400, "Invalid image");
+  const record = body as Record<string, unknown>;
+  if (typeof record.mime !== "string" || !AVATAR_TYPES.includes(record.mime as AvatarMime)) {
+    throw new HttpError(400, "Use a WebP, JPEG, or PNG image");
+  }
+  const mime = record.mime as AvatarMime;
+  if (typeof record.data !== "string" || !B64.test(record.data)) throw new HttpError(400, "Invalid image");
+  const bytes = Buffer.from(record.data, "base64");
+  if (bytes.length === 0) throw new HttpError(400, "Invalid image");
+  if (bytes.length > AVATAR_MAX) throw new HttpError(413, "Image must be under 200 KB");
+  if (sniffImage(bytes) !== mime) throw new HttpError(400, "Image contents don't match its type");
+  return { mime, bytes };
 }

@@ -37,7 +37,8 @@ export async function start(options: { port?: number; host?: string; dataDir?: s
               scriptSrc: ["'self'"],
               styleSrc: ["'self'", "'unsafe-inline'"],
               imgSrc: ["'self'", "blob:", "data:"],
-              connectSrc: ["'self'", "ws:", "wss:"],
+              mediaSrc: ["'self'", "blob:"],
+              connectSrc: ["'self'", "ws:", "wss:", "stun:", "turn:", "stuns:", "turns:"],
               fontSrc: ["'self'", "data:"],
               objectSrc: ["'none'"],
               baseUri: ["'self'"],
@@ -49,6 +50,10 @@ export async function start(options: { port?: number; host?: string; dataDir?: s
       crossOriginEmbedderPolicy: false,
     }),
   );
+  app.use((_req, res, next) => {
+    res.setHeader("Permissions-Policy", "microphone=(self), camera=()");
+    next();
+  });
   app.use(express.json({ limit: "4mb" }));
   app.use(cookieParser());
   if (!production && process.env.NODE_ENV !== "test") {

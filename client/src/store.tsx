@@ -16,6 +16,7 @@ import {
 } from "@shared/crypto";
 import type { PublicUser, Receipt, WireConversation, WireMessage } from "@shared/types";
 import { api, ApiError, ensureCsrf } from "./api";
+import { callLogText } from "./format";
 import { loadIdentity, loadNonces, saveIdentity, saveNonces } from "./idb";
 
 export type Me = {
@@ -34,12 +35,13 @@ export type Msg = {
   pending: boolean;
   failed: boolean;
   failedDecrypt: boolean;
-  type: "text" | "image" | "unknown";
+  type: "text" | "image" | "call" | "unknown";
   text: string;
   caption: string;
   imageUrl?: string;
   fileName?: string;
   nonce?: string;
+  callId?: string;
   receipts: Receipt[];
 };
 
@@ -64,6 +66,7 @@ export type State = {
   loadingMessages: boolean;
   authError: string | null;
   busy: boolean;
+  avatarRev: Record<string, number | null>;
 };
 
 type Identity = { privateKey: CryptoKey; publicJwk: PublicJwk };
@@ -88,10 +91,19 @@ function memberKeys(conv: WireConversation, myPublic: PublicJwk, myId: string): 
 }
 
 function previewFrom(message: Msg, mine: boolean): string {
+  if (message.type === "call") return message.text;
   const prefix = mine ? "You: " : "";
   if (message.failedDecrypt) return `${prefix}Encrypted message`;
   if (message.type === "image") return `${prefix}${message.caption || "Photo"}`;
   return `${prefix}${message.text.replace(/\s+/g, " ").slice(0, 80)}`;
+}
+
+function durationFromLabel(text: string): number {
+  const long = /^Voice call, (\d+):(\d{2}):(\d{2})$/.exec(text);
+  if (long) return Number(long[1]) * 3600 + Number(long[2]) * 60 + Number(long[3]);
+  const short = /^Voice call, (\d+):(\d{2})$/.exec(text);
+  if (short) return Number(short[1]) * 60 + Number(short[2]);
+  return 0;
 }
 
 function friendly(error: unknown): string {
@@ -113,6 +125,7 @@ function createChatStore() {
   const deliveredSent = new Set<string>();
   const readSent = new Set<string>();
   const imageBytes = new Map<string, Uint8Array>();
+  const loggedCalls = new Set<string>();
   const typingTimers = new Map<string, number>();
   let noticeTimer = 0;
   let nonceTimer = 0;
@@ -138,6 +151,7 @@ function createChatStore() {
     loadingMessages: false,
     authError: null,
     busy: false,
+    avatarRev: {},
   };
 
   const getState = () => state;
@@ -200,6 +214,9 @@ function createChatStore() {
     };
     if (!payload) return base;
     if (payload.type === "text") return { ...base, type: "text", text: payload.text };
+    if (payload.type === "call") {
+      return { ...base, type: "call", text: callLogText(payload.outcome, payload.durationSec), callId: payload.callId };
+    }
     const bytes = b64decode(payload.data);
     const mime = sniffImage(bytes);
     if (!mime) return { ...base, failedDecrypt: true, text: "This attachment isn't a supported image" };
@@ -238,8 +255,14 @@ function createChatStore() {
     const mine = conv.lastMessage.senderId === state.me.id;
     try {
       const payload = await openWire(conv, conv.lastMessage);
-      const text = payload.type === "text" ? payload.text : payload.caption || "Photo";
-      const preview = `${mine ? "You: " : ""}${text.replace(/\s+/g, " ").slice(0, 80)}`;
+      const text =
+        payload.type === "text"
+          ? payload.text
+          : payload.type === "call"
+            ? callLogText(payload.outcome, payload.durationSec)
+            : payload.caption || "Photo";
+      const preview =
+        payload.type === "call" ? text : `${mine ? "You: " : ""}${text.replace(/\s+/g, " ").slice(0, 80)}`;
       if (dead) return;
       update((current) => ({
         ...current,
@@ -331,8 +354,17 @@ function createChatStore() {
         if (remoteIds.has(local.id)) continue;
         if ((epochs.get(local.id) ?? 0) !== (startedEpochs.get(local.id) ?? 0)) merged.push(local);
       }
-      return { ...current, conversations: merged.sort(sortConv) };
-    });
+        const avatarRev = { ...current.avatarRev };
+        for (const remote of conversations) {
+          for (const member of remote.members) {
+            if (typeof member.avatarUpdatedAt === "number") {
+              const currentRev = avatarRev[member.id];
+              if (typeof currentRev !== "number" || member.avatarUpdatedAt > currentRev) avatarRev[member.id] = member.avatarUpdatedAt;
+            } else if (!(member.id in avatarRev)) avatarRev[member.id] = null;
+          }
+        }
+        return { ...current, conversations: merged.sort(sortConv), avatarRev };
+      });
     for (const conv of state.conversations) {
       if (conv.lastMessage && (conv.preview === "Encrypted message" || conv.preview === "")) void decryptPreview(conv.id);
     }
@@ -354,7 +386,9 @@ function createChatStore() {
   }
 
   async function decryptNew(conv: WireConversation, wires: WireMessage[]): Promise<Msg[]> {
-    const known = new Set((state.messages[conv.id] || []).map((message) => message.id));
+    const existing = state.messages[conv.id] || [];
+    const known = new Set(existing.map((message) => message.id));
+    const knownCalls = new Set(existing.map((message) => message.callId).filter((id): id is string => Boolean(id)));
     const fresh = wires.filter((wire) => !known.has(wire.id));
     const decoded = await Promise.all(
       fresh.map(async (wire) => {
@@ -369,6 +403,7 @@ function createChatStore() {
     const messages: Msg[] = [];
     for (const item of decoded) {
       if (item.payload && rememberNonce(item.payload.nonce, item.wire.id) === "duplicate") continue;
+      if (item.payload?.type === "call" && knownCalls.has(item.payload.callId)) continue;
       messages.push(messageFrom(item.wire, item.payload));
     }
     return messages;
@@ -396,6 +431,19 @@ function createChatStore() {
     next.on("identity:changed", () => {
       clearKeyCache();
       void refreshConversations().catch(() => undefined);
+    });
+    next.on("avatar", (payload: { userId?: string; avatarUpdatedAt?: number | null }) => {
+      if (!payload?.userId) return;
+      const avatarUpdatedAt = typeof payload.avatarUpdatedAt === "number" ? payload.avatarUpdatedAt : null;
+      const userId = payload.userId;
+      update((current) => ({
+        ...current,
+        avatarRev: { ...current.avatarRev, [userId]: avatarUpdatedAt },
+        conversations: current.conversations.map((conv) => ({
+          ...conv,
+          members: conv.members.map((member) => (member.id === userId ? { ...member, avatarUpdatedAt } : member)),
+        })),
+      }));
     });
   }
 
@@ -430,7 +478,16 @@ function createChatStore() {
     bump(message.conversationId);
     update((current) => {
       const list = current.messages[message.conversationId] || [];
-      if (list.some((item) => item.id === msg.id || (msg.nonce && item.nonce === msg.nonce && !item.pending))) return current;
+      if (
+        list.some(
+          (item) =>
+            item.id === msg.id ||
+            (msg.nonce && item.nonce === msg.nonce && !item.pending) ||
+            (msg.callId && item.callId === msg.callId),
+        )
+      ) {
+        return current;
+      }
       const pending = list.find((item) => item.pending && item.nonce === msg.nonce);
       const withoutPending = pending ? list.filter((item) => item.id !== pending.id) : list;
       const nextMessages = [...withoutPending, msg].sort((a, b) => a.seq - b.seq);
@@ -560,6 +617,7 @@ function createChatStore() {
         },
         serverKey: user.publicKey,
         keyStatus: "missing",
+        avatarRev: { ...current.avatarRev, [user.id]: user.avatarUpdatedAt },
       }));
       return;
     }
@@ -573,13 +631,25 @@ function createChatStore() {
       publicKey: local.publicJwk,
     };
     if (mismatch) {
-      update((current) => ({ ...current, me, serverKey: user.publicKey, keyStatus: "mismatch" }));
+      update((current) => ({
+        ...current,
+        me,
+        serverKey: user.publicKey,
+        keyStatus: "mismatch",
+        avatarRev: { ...current.avatarRev, [user.id]: user.avatarUpdatedAt },
+      }));
       return;
     }
     const stored = await loadNonces();
     nonceMap.clear();
     for (const [nonce, id] of stored) nonceMap.set(nonce, id);
-    update((current) => ({ ...current, me, serverKey: user.publicKey, keyStatus: "ready" }));
+    update((current) => ({
+      ...current,
+      me,
+      serverKey: user.publicKey,
+      keyStatus: "ready",
+      avatarRev: { ...current.avatarRev, [user.id]: user.avatarUpdatedAt },
+    }));
     installSocket();
     await refreshConversations();
   }
@@ -753,6 +823,7 @@ function createChatStore() {
       clearKeyCache();
       nonceMap.clear();
       cleared.clear();
+      loggedCalls.clear();
       for (const list of Object.values(state.messages)) {
         for (const message of list) if (message.imageUrl) URL.revokeObjectURL(message.imageUrl);
       }
@@ -770,6 +841,7 @@ function createChatStore() {
         connected: false,
         authError: null,
         notice: null,
+        avatarRev: {},
       }));
     },
     async publishLocalKey() {
@@ -956,6 +1028,10 @@ function createChatStore() {
         const bytes = imageBytes.get(id);
         imageBytes.delete(id);
         if (bytes) this.sendImage(bytes, message.fileName || "image", message.caption);
+      } else if (message.type === "call" && message.callId) {
+        loggedCalls.delete(message.callId);
+        const outcome = message.text.startsWith("Voice call") ? "completed" : "missed";
+        this.sendCallLog(conversationId, message.callId, outcome, outcome === "completed" ? durationFromLabel(message.text) : 0);
       } else {
         this.sendText(message.text);
       }
@@ -1005,6 +1081,74 @@ function createChatStore() {
       });
       upsert(conversation);
       notify(`${conversation.members.find((member) => member.username === username)?.displayName || username} joined. They can read new messages only.`);
+    },
+    getSocket() {
+      return socket;
+    },
+    flash(text: string) {
+      notify(text);
+    },
+    rememberAvatars(people: { id: string; avatarUpdatedAt: number | null }[]) {
+      update((current) => {
+        const avatarRev = { ...current.avatarRev };
+        for (const person of people) {
+          if (!(person.id in avatarRev)) avatarRev[person.id] = person.avatarUpdatedAt;
+        }
+        return { ...current, avatarRev };
+      });
+    },
+    async setAvatar(bytes: Uint8Array, mime: "image/webp" | "image/jpeg" | "image/png") {
+      const { avatarUpdatedAt } = await api<{ avatarUpdatedAt: number }>("/api/me/avatar", {
+        method: "PUT",
+        body: JSON.stringify({ mime, data: b64encode(bytes) }),
+      });
+      const id = state.me?.id;
+      if (!id) return;
+      update((current) => ({ ...current, avatarRev: { ...current.avatarRev, [id]: avatarUpdatedAt } }));
+    },
+    async clearAvatar() {
+      await api("/api/me/avatar", { method: "DELETE" });
+      const id = state.me?.id;
+      if (!id) return;
+      update((current) => ({ ...current, avatarRev: { ...current.avatarRev, [id]: null } }));
+    },
+    sendCallLog(conversationId: string, callId: string, outcome: "completed" | "missed", durationSec: number) {
+      if (!/^[a-f0-9]{32}$/.test(callId) || loggedCalls.has(callId)) return;
+      const me = state.me;
+      const conv = state.conversations.find((item) => item.id === conversationId);
+      if (!me || !conv || conv.type !== "direct") return;
+      loggedCalls.add(callId);
+      const safeDuration = outcome === "completed" ? Math.max(0, Math.min(86_400, Math.floor(durationSec))) : 0;
+      const text = callLogText(outcome, safeDuration);
+      const nonce = randomNonce();
+      const payload: PlainPayload = {
+        v: 1,
+        type: "call",
+        callId,
+        outcome,
+        durationSec: safeDuration,
+        text,
+        senderId: me.id,
+        conversationId,
+        nonce,
+      };
+      const optimistic: Msg = {
+        id: `local-${nonce.slice(0, 12)}`,
+        conversationId,
+        senderId: me.id,
+        seq: Date.now() * 1000,
+        createdAt: Date.now(),
+        pending: true,
+        failed: false,
+        failedDecrypt: false,
+        type: "call",
+        text,
+        caption: "",
+        nonce,
+        callId,
+        receipts: [],
+      };
+      enqueue(() => doSend(conversationId, payload, optimistic));
     },
   };
 

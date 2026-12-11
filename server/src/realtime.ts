@@ -16,6 +16,7 @@ import {
   type DB,
   type MessageRow,
 } from "./db.ts";
+import { createCallRelay } from "./calls.ts";
 import { HttpError, isId, newId, parseCipherBody, requestOriginAllowed, takeToken } from "./security.ts";
 import type { RealtimeHooks } from "./routes.ts";
 
@@ -32,6 +33,7 @@ function readCookie(header: string | undefined, name: string): string | null {
 
 export function attachRealtime(io: Server, db: DB): RealtimeHooks {
   const socketsByUser = new Map<string, Set<string>>();
+  const calls = createCallRelay(io, db);
 
   const isOnline = (userId: string) => (socketsByUser.get(userId)?.size ?? 0) > 0;
 
@@ -213,7 +215,34 @@ export function attachRealtime(io: Server, db: DB): RealtimeHooks {
     socket.on("delivered", onReceipt("delivered"));
     socket.on("read", onReceipt("read"));
 
+    socket.on("call:offer", (payload: unknown, ack?: unknown) => {
+      afterReady(async () => {
+        calls.onOffer(socket, userId, payload, ack);
+      });
+    });
+    socket.on("call:answer", (payload: unknown, ack?: unknown) => {
+      afterReady(async () => {
+        calls.onAnswer(socket, userId, payload, ack);
+      });
+    });
+    socket.on("call:ice", (payload: unknown) => {
+      afterReady(async () => {
+        calls.onIce(socket, userId, payload);
+      });
+    });
+    socket.on("call:hangup", (payload: unknown, ack?: unknown) => {
+      afterReady(async () => {
+        calls.onHangup(socket, userId, payload, ack);
+      });
+    });
+    socket.on("call:decline", (payload: unknown, ack?: unknown) => {
+      afterReady(async () => {
+        calls.onDecline(socket, userId, payload, ack);
+      });
+    });
+
     socket.on("disconnect", () => {
+      calls.onDisconnect(socket.id);
       const current = socketsByUser.get(userId);
       current?.delete(socket.id);
       if (current && current.size === 0) socketsByUser.delete(userId);
@@ -240,6 +269,16 @@ export function attachRealtime(io: Server, db: DB): RealtimeHooks {
         for (const conversationId of await listConversationIds(db, userId)) {
           io.to(`conv:${conversationId}`).emit("identity:changed", { userId, conversationId });
         }
+      })();
+    },
+    avatarChanged(userId, avatarUpdatedAt) {
+      return (async () => {
+        const payload = { userId, avatarUpdatedAt };
+        const recipients = new Set<string>([userId]);
+        for (const conversationId of await listConversationIds(db, userId)) {
+          for (const member of await listMembers(db, conversationId)) recipients.add(member.id);
+        }
+        for (const recipient of recipients) io.to(`user:${recipient}`).emit("avatar", payload);
       })();
     },
   };

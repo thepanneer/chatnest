@@ -1,15 +1,19 @@
 import { Router, type Request, type Response } from "express";
 import type { Envelope, PublicJwk } from "../../shared/crypto.ts";
 import type { Member, PublicUser, Receipt, UserSearchHit, WireConversation, WireMessage } from "../../shared/types.ts";
+import { iceServersFromEnv } from "./calls.ts";
 import {
   addMember,
+  avatarTimes,
   countUnread,
   createDirect,
   createGroup,
   createSession,
   createUser,
+  deleteAvatar,
   deleteSession,
   getAuthUser,
+  getAvatar,
   getConversation,
   getSessionUser,
   getUserById,
@@ -20,6 +24,7 @@ import {
   listMembers,
   listMessages,
   memberRole,
+  putAvatar,
   receiptsFor,
   searchUsers,
   setPublicKey,
@@ -41,6 +46,7 @@ import {
   memberSchema,
   newId,
   newToken,
+  parseAvatarUpload,
   parsePublicKey,
   publicKeyBodySchema,
   rateLimit,
@@ -56,6 +62,7 @@ export type RealtimeHooks = {
   isOnline(userId: string): boolean;
   conversationReady(conversationId: string, memberIds: string[]): void | Promise<void>;
   identityChanged(userId: string): void | Promise<void>;
+  avatarChanged(userId: string, avatarUpdatedAt: number | null): void | Promise<void>;
 };
 
 function asyncRoute(handler: (req: Request, res: Response) => Promise<void>) {
@@ -75,18 +82,24 @@ function parseKey(value: string | null): PublicJwk | null {
   }
 }
 
-function toPublicUser(row: UserRow): PublicUser {
+function toPublicUser(row: UserRow, avatarUpdatedAt: number | null): PublicUser {
   return {
     id: row.id,
     username: row.username,
     displayName: row.display_name,
     publicKey: parseKey(row.public_key_jwk),
+    avatarUpdatedAt,
   };
 }
 
-function toMember(row: MemberRow, hooks: RealtimeHooks): Member {
+async function presentUser(db: DB, row: UserRow): Promise<PublicUser> {
+  const stamps = await avatarTimes(db, [row.id]);
+  return toPublicUser(row, stamps.get(row.id) ?? null);
+}
+
+function toMember(row: MemberRow, hooks: RealtimeHooks, avatarUpdatedAt: number | null): Member {
   return {
-    ...toPublicUser(row),
+    ...toPublicUser(row, avatarUpdatedAt),
     role: row.role,
     online: hooks.isOnline(row.id),
     lastSeen: row.last_seen,
@@ -137,7 +150,12 @@ async function presentConversation(
 ): Promise<WireConversation> {
   const conversation = await getConversation(db, conversationId);
   if (!conversation || !(await isMember(db, conversationId, viewerId))) throw new HttpError(404, "Chat not found");
-  const members = (await listMembers(db, conversationId)).map((row) => toMember(row, hooks));
+  const memberRows = await listMembers(db, conversationId);
+  const stamps = await avatarTimes(
+    db,
+    memberRows.map((row) => row.id),
+  );
+  const members = memberRows.map((row) => toMember(row, hooks, stamps.get(row.id) ?? null));
   const latest = await lastMessage(db, conversationId);
   const receipts = latest ? (await receiptMap(db, [latest])).get(latest.id) ?? [] : [];
   return {
@@ -233,7 +251,7 @@ export function createApi(db: DB, hooks: RealtimeHooks): Router {
     const sessionId = newToken();
     await createSession(db, sessionId, user.id, sessionExpiry(now), now);
     setSessionCookie(res, req, sessionId);
-    res.status(201).json({ user: toPublicUser(user) });
+    res.status(201).json({ user: await presentUser(db, user) });
   }));
 
   router.post("/auth/login", authIpLimit, authUserLimit, asyncRoute(async (req, res) => {
@@ -247,7 +265,7 @@ export function createApi(db: DB, hooks: RealtimeHooks): Router {
     const sessionId = newToken();
     await createSession(db, sessionId, authUser.id, sessionExpiry(now), now);
     setSessionCookie(res, req, sessionId);
-    res.json({ user: toPublicUser(authUser) });
+    res.json({ user: await presentUser(db, authUser) });
   }));
 
   router.post("/auth/logout", asyncRoute(async (req, res) => {
@@ -258,7 +276,7 @@ export function createApi(db: DB, hooks: RealtimeHooks): Router {
   }));
 
   router.get("/auth/me", asyncRoute(async (req, res) => {
-    res.json({ user: toPublicUser(await requireUser(db, req)) });
+    res.json({ user: await presentUser(db, await requireUser(db, req)) });
   }));
 
   router.post("/auth/public-key", asyncRoute(async (req, res) => {
@@ -270,7 +288,7 @@ export function createApi(db: DB, hooks: RealtimeHooks): Router {
     await hooks.identityChanged(user.id);
     const updated = await getUserById(db, user.id);
     if (!updated) throw new HttpError(401, "Unauthorized");
-    res.json({ user: toPublicUser(updated) });
+    res.json({ user: await presentUser(db, updated) });
   }));
 
   router.get("/users/search", searchLimit, asyncRoute(async (req, res) => {
@@ -282,12 +300,59 @@ export function createApi(db: DB, hooks: RealtimeHooks): Router {
       res.json({ users: [] satisfies UserSearchHit[] });
       return;
     }
-    const users: UserSearchHit[] = (await searchUsers(db, query, user.id)).map((row) => ({
+    const rows = await searchUsers(db, query, user.id);
+    const stamps = await avatarTimes(
+      db,
+      rows.map((row) => row.id),
+    );
+    const users: UserSearchHit[] = rows.map((row) => ({
       id: row.id,
       username: row.username,
       displayName: row.display_name,
+      avatarUpdatedAt: stamps.get(row.id) ?? null,
     }));
     res.json({ users });
+  }));
+
+  router.get("/ice-servers", asyncRoute(async (req, res) => {
+    await requireUser(db, req);
+    res.json({ iceServers: iceServersFromEnv() });
+  }));
+
+  router.put("/me/avatar", asyncRoute(async (req, res) => {
+    const user = await requireUser(db, req);
+    const avatar = parseAvatarUpload(req.body);
+    const updatedAt = Date.now();
+    await putAvatar(db, user.id, avatar.mime, avatar.bytes, updatedAt);
+    await hooks.avatarChanged(user.id, updatedAt);
+    res.json({ avatarUpdatedAt: updatedAt });
+  }));
+
+  router.delete("/me/avatar", asyncRoute(async (req, res) => {
+    const user = await requireUser(db, req);
+    await deleteAvatar(db, user.id);
+    await hooks.avatarChanged(user.id, null);
+    res.json({ avatarUpdatedAt: null });
+  }));
+
+  router.get("/users/:id/avatar", asyncRoute(async (req, res) => {
+    await requireUser(db, req);
+    if (!isId(req.params.id)) throw new HttpError(404, "No photo");
+    const avatar = await getAvatar(db, req.params.id);
+    if (!avatar) throw new HttpError(404, "No photo");
+    const etag = `"${avatar.updatedAt.toString(36)}-${avatar.bytes.length}"`;
+    res.set("ETag", etag);
+    res.set("Cache-Control", "private, max-age=86400");
+    res.set("X-Content-Type-Options", "nosniff");
+    res.set("Content-Type", avatar.contentType);
+    const matches = (req.get("If-None-Match") || "")
+      .split(",")
+      .some((part) => part.trim() === etag);
+    if (matches) {
+      res.status(304).end();
+      return;
+    }
+    res.send(avatar.bytes);
   }));
 
   router.get("/conversations", asyncRoute(async (req, res) => {

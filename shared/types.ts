@@ -5,12 +5,15 @@ export type PublicUser = {
   username: string;
   displayName: string;
   publicKey: PublicJwk | null;
+  /** Milliseconds when the current profile photo was saved, or null when there is none. */
+  avatarUpdatedAt: number | null;
 };
 
 export type UserSearchHit = {
   id: string;
   username: string;
   displayName: string;
+  avatarUpdatedAt: number | null;
 };
 
 export type Member = {
@@ -18,6 +21,7 @@ export type Member = {
   username: string;
   displayName: string;
   publicKey: PublicJwk | null;
+  avatarUpdatedAt: number | null;
   role: "admin" | "member";
   online: boolean;
   lastSeen: number | null;

@@ -185,3 +185,71 @@ test("two people and a group exchange encrypted messages", async ({ browser }) =
   await bobContext.close();
   await charlieContext.close();
 });
+
+test("a voice call connects and a profile photo shows up for the other person", async ({ browser }) => {
+  const stamp = Date.now().toString(36).slice(-6);
+  const ada = { username: `d${stamp}da`, displayName: "Ada Shore", password: "cedar-waxwing-42" };
+  const ben = { username: `e${stamp}en`, displayName: "Ben Shore", password: "river-stone-42" };
+  const adaContext = await browser.newContext({ viewport: { width: 390, height: 844 }, locale: "en-US", permissions: ["microphone"] });
+  const benContext = await browser.newContext({ viewport: { width: 1280, height: 800 }, locale: "en-US", permissions: ["microphone"] });
+  const adaPage = await adaContext.newPage();
+  const benPage = await benContext.newPage();
+  await prepare(adaPage);
+  await prepare(benPage);
+  await signup(adaPage, ada);
+  await signup(benPage, ben);
+
+  await adaPage.getByTestId("user-search").fill(ben.username);
+  await adaPage.locator(`[data-testid="user-result"][data-username="${ben.username}"]`).click();
+  await benPage.locator(`[data-testid="chat-row"][data-name="${ada.displayName}"]`).click();
+  await adaPage.getByTestId("back").click();
+
+  const png = await adaPage.evaluate(async () => {
+    const canvas = document.createElement("canvas");
+    canvas.width = 320;
+    canvas.height = 180;
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error("canvas");
+    context.fillStyle = "#1e6b45";
+    context.fillRect(0, 0, 320, 180);
+    context.fillStyle = "#f2c14e";
+    context.fillRect(40, 20, 80, 140);
+    const blob = await new Promise<Blob>((resolve) => canvas.toBlob((value) => resolve(value as Blob), "image/png"));
+    return Array.from(new Uint8Array(await blob.arrayBuffer()));
+  });
+  await adaPage.getByTestId("profile-button").click();
+  await adaPage.getByTestId("avatar-file").setInputFiles({
+    name: "ada.png",
+    mimeType: "image/png",
+    buffer: Buffer.from(png),
+  });
+  await expect(adaPage.getByTestId("avatar-preview")).toBeVisible();
+  await adaPage.getByTestId("avatar-save").click();
+  await expect(adaPage.getByTestId("profile-dialog")).toBeHidden();
+  await expect(benPage.locator(`[data-testid="user-avatar"][data-name="${ada.displayName}"] img`).first()).toBeVisible();
+  await adaPage.locator(`[data-testid="chat-row"][data-name="${ben.displayName}"]`).click();
+  await expect(adaPage.getByTestId("call-button")).toBeVisible();
+
+  await adaPage.getByTestId("call-button").click();
+  await expect(adaPage.getByTestId("outgoing-call")).toBeVisible();
+  await expect(benPage.getByTestId("incoming-call")).toContainText(ada.displayName);
+  await expect(benPage.getByTestId("incoming-call").locator("img")).toBeVisible();
+  await benPage.getByTestId("call-accept").click();
+  await expect(adaPage.getByTestId("in-call")).toHaveAttribute("data-call-state", "connected", { timeout: 30_000 });
+  await expect(benPage.getByTestId("in-call")).toHaveAttribute("data-call-state", "connected", { timeout: 30_000 });
+  await adaPage.getByTestId("call-mute").click();
+  await adaPage.getByTestId("call-speaker").click();
+  await adaPage.getByTestId("call-hangup").click();
+  await expect(adaPage.getByTestId("in-call")).toBeHidden();
+  await expect(adaPage.getByTestId("call-log").last()).toContainText("Voice call");
+  await expect(benPage.getByTestId("call-log").last()).toContainText("Voice call");
+
+  await adaPage.getByTestId("open-contact").click();
+  await expect(adaPage.getByTestId("contact-info")).toContainText(ben.displayName);
+  await expect(adaPage.getByTestId("contact-safety")).toBeVisible();
+  await adaPage.screenshot({ path: path.join(shots, "contact.png") });
+  await adaPage.getByTestId("close-contact").click();
+
+  await adaContext.close();
+  await benContext.close();
+});

@@ -411,7 +411,10 @@ export async function openDatabase(sqliteFile: string): Promise<DB> {
 
 function migrateSqlite(database: Database.Database): void {
   const version = database.pragma("user_version", { simple: true }) as number;
-  if (version >= 1) return;
+  if (version >= 1) {
+    ensureAvatarTableSqlite(database);
+    return;
+  }
   database.exec(`
     CREATE TABLE users (
       id TEXT PRIMARY KEY,
@@ -472,6 +475,18 @@ function migrateSqlite(database: Database.Database): void {
     );
   `);
   database.pragma("user_version = 1");
+  ensureAvatarTableSqlite(database);
+}
+
+function ensureAvatarTableSqlite(database: Database.Database): void {
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS avatars (
+      user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      content_type TEXT NOT NULL,
+      bytes BLOB NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+  `);
 }
 
 const POSTGRES_SCHEMA = [
@@ -525,6 +540,12 @@ const POSTGRES_SCHEMA = [
       status TEXT NOT NULL CHECK (status IN ('delivered', 'read')),
       updated_at BIGINT NOT NULL,
       PRIMARY KEY (message_id, user_id)
+    )`,
+  `CREATE TABLE IF NOT EXISTS avatars (
+      user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      content_type TEXT NOT NULL,
+      bytes BYTEA NOT NULL,
+      updated_at BIGINT NOT NULL
     )`,
 ];
 
@@ -864,6 +885,58 @@ export async function upsertReceipt(
   return Boolean(row);
 }
 
+export type AvatarRecord = {
+  contentType: string;
+  bytes: Buffer;
+  updatedAt: number;
+};
+
+function avatarBytes(value: unknown): Buffer {
+  if (Buffer.isBuffer(value)) return value;
+  if (value instanceof Uint8Array) return Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+  if (typeof value === "string") {
+    if (value.startsWith("\\x")) return Buffer.from(value.slice(2), "hex");
+    return Buffer.from(value, "binary");
+  }
+  throw new Error("Avatar bytes missing");
+}
+
+export async function avatarTimes(db: DB, userIds: string[]): Promise<Map<string, number>> {
+  if (userIds.length === 0) return new Map();
+  const marks = userIds.map(() => "?").join(",");
+  const rows = await all<{ user_id: string; updated_at: number }>(
+    db,
+    `SELECT user_id, updated_at FROM avatars WHERE user_id IN (${marks})`,
+    userIds,
+  );
+  return new Map(rows.map((row) => [row.user_id, row.updated_at]));
+}
+
+export async function getAvatar(db: DB, userId: string): Promise<AvatarRecord | null> {
+  const row = await get<{ content_type: string; bytes: unknown; updated_at: number }>(
+    db,
+    "SELECT content_type, bytes, updated_at FROM avatars WHERE user_id = ?",
+    [userId],
+  );
+  if (!row) return null;
+  return { contentType: row.content_type, bytes: avatarBytes(row.bytes), updatedAt: row.updated_at };
+}
+
+export async function putAvatar(db: DB, userId: string, contentType: string, bytes: Buffer, updatedAt: number): Promise<void> {
+  await run(
+    db,
+    `INSERT INTO avatars (user_id, content_type, bytes, updated_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT (user_id) DO UPDATE
+     SET content_type = excluded.content_type, bytes = excluded.bytes, updated_at = excluded.updated_at`,
+    [userId, contentType, bytes, updatedAt],
+  );
+}
+
+export async function deleteAvatar(db: DB, userId: string): Promise<void> {
+  await run(db, "DELETE FROM avatars WHERE user_id = ?", [userId]);
+}
+
 export async function clearAllData(db: DB): Promise<void> {
   if (db.kind === "postgres") {
     const row = await get<{ current_database: string }>(db, "SELECT current_database() AS current_database");
@@ -871,12 +944,13 @@ export async function clearAllData(db: DB): Promise<void> {
     if (!name.toLowerCase().includes("test")) {
       throw new Error(`Refusing to erase Postgres database "${name}". The database name must contain "test".`);
     }
-    await run(db, "TRUNCATE receipts, messages, members, conversations, sessions, users RESTART IDENTITY CASCADE");
+    await run(db, "TRUNCATE avatars, receipts, messages, members, conversations, sessions, users RESTART IDENTITY CASCADE");
     await run(db, "SELECT setval('messages_seq', 1, false)");
     return;
   }
   await transaction(db, async () => {
     for (const sql of [
+      "DELETE FROM avatars",
       "DELETE FROM receipts",
       "DELETE FROM messages",
       "DELETE FROM members",
@@ -897,6 +971,7 @@ export async function storedText(db: DB): Promise<string> {
     `SELECT coalesce(conversation_id, '') || coalesce(user_id, '') || coalesce(role, '') AS t FROM members`,
     `SELECT coalesce(id, '') || coalesce(conversation_id, '') || coalesce(sender_id, '') || coalesce(ciphertext, '') || coalesce(iv, '') || coalesce(envelopes, '') AS t FROM messages`,
     `SELECT coalesce(message_id, '') || coalesce(user_id, '') || coalesce(status, '') AS t FROM receipts`,
+    `SELECT coalesce(user_id, '') || coalesce(content_type, '') AS t FROM avatars`,
   ];
   const parts: string[] = [];
   for (const sql of queries) {

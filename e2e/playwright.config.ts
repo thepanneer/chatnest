@@ -16,6 +16,13 @@ export default defineConfig({
     channel: "chrome",
     viewport: { width: 1440, height: 900 },
     trace: "retain-on-failure",
+    launchOptions: {
+      args: [
+        "--use-fake-ui-for-media-stream",
+        "--use-fake-device-for-media-stream",
+        "--disable-features=WebRtcHideLocalIpsWithMdns",
+      ],
+    },
   },
   webServer: {
     command: "npm run dev",

@@ -6,6 +6,7 @@ import test from "node:test";
 import { io, type Socket } from "socket.io-client";
 import { generateIdentity, openMessage, sealMessage, type MemberKey } from "../shared/crypto.ts";
 import { clearAllData, storedText, type DB } from "../server/src/db.ts";
+import { iceServersFromEnv } from "../server/src/calls.ts";
 import { originAllowed, resetRateLimits, takeToken } from "../server/src/security.ts";
 import type { PublicJwk } from "../shared/crypto.ts";
 import type { WireConversation, WireMessage } from "../shared/types.ts";
@@ -66,6 +67,14 @@ class Client {
 
   async csrf() {
     await this.request("/api/csrf");
+  }
+
+  async raw(pathname: string, extra: Record<string, string> = {}) {
+    const headers = new Headers(extra);
+    if (this.jar.size) headers.set("cookie", [...this.jar].map(([key, value]) => `${key}=${value}`).join("; "));
+    const response = await fetch(`${started.url}${pathname}`, { headers });
+    const body = Buffer.from(await response.arrayBuffer());
+    return { status: response.status, headers: response.headers, body };
   }
 
   connect(): Promise<Socket> {
@@ -200,7 +209,11 @@ test("auth cookies, csrf, headers, and search stay tight", async () => {
   const found = await alice.client.request("/api/users/search?q=cookie");
   const users = found.data.users as Record<string, unknown>[];
   assert.equal(users.length, 1);
-  assert.deepEqual(Object.keys(users[0]).sort(), ["displayName", "id", "username"]);
+  assert.deepEqual(Object.keys(users[0]).sort(), ["avatarUpdatedAt", "displayName", "id", "username"]);
+  assert.equal(users[0].avatarUpdatedAt, null);
+
+  const healthPolicy = health.headers.get("permissions-policy");
+  assert.equal(healthPolicy, "microphone=(self), camera=()");
 });
 
 test("direct messages are ciphertext on the server and receipts move to read", async () => {
@@ -415,6 +428,271 @@ test("group fan-out hides history from a member added later", async () => {
     text: "this should never be stored",
   });
   assert.equal(plaintext.ok, false);
+});
+
+const PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+  "base64",
+);
+const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+
+function tinyWebp(): Buffer {
+  const bytes = Buffer.alloc(12);
+  bytes.write("RIFF", 0, "ascii");
+  bytes.writeUInt32LE(4, 4);
+  bytes.write("WEBP", 8, "ascii");
+  return bytes;
+}
+
+test("avatars are authenticated, validated, and readable by another user", async () => {
+  const alice = await signup("alicepic", "Alice Pic");
+  const bob = await signup("bobpic", "Bob Pic");
+  const bobSocket = await bob.client.connect();
+  const chat = await alice.client.request("/api/conversations/direct", { method: "POST", body: { username: "bobpic" } });
+  assert.equal(chat.status, 200);
+
+  const anon = await fetch(`${started.url}/api/users/${alice.user.id}/avatar`);
+  assert.equal(anon.status, 401);
+
+  const missingToken = await alice.client.request("/api/me/avatar", {
+    method: "PUT",
+    csrf: false,
+    body: { mime: "image/png", data: PNG.toString("base64") },
+  });
+  assert.equal(missingToken.status, 403);
+
+  const gif = await alice.client.request("/api/me/avatar", {
+    method: "PUT",
+    body: { mime: "image/gif", data: Buffer.from("GIF89a").toString("base64") },
+  });
+  assert.equal(gif.status, 400);
+
+  const mismatch = await alice.client.request("/api/me/avatar", {
+    method: "PUT",
+    body: { mime: "image/png", data: JPEG.toString("base64") },
+  });
+  assert.equal(mismatch.status, 400);
+
+  const oversized = Buffer.alloc(200 * 1024 + 1, 0);
+  PNG.copy(oversized);
+  const tooBig = await alice.client.request("/api/me/avatar", {
+    method: "PUT",
+    body: { mime: "image/png", data: oversized.toString("base64") },
+  });
+  assert.equal(tooBig.status, 413);
+
+  const changed = once<{ userId: string; avatarUpdatedAt: number | null }>(bobSocket, "avatar");
+  const saved = await alice.client.request("/api/me/avatar", {
+    method: "PUT",
+    body: { mime: "image/png", data: PNG.toString("base64") },
+  });
+  assert.equal(saved.status, 200);
+  assert.equal(typeof saved.data.avatarUpdatedAt, "number");
+  const event = await changed;
+  assert.equal(event.userId, alice.user.id);
+  assert.equal(event.avatarUpdatedAt, saved.data.avatarUpdatedAt);
+
+  const own = await alice.client.raw(`/api/users/${alice.user.id}/avatar`);
+  assert.equal(own.status, 200);
+  assert.equal(own.headers.get("content-type"), "image/png");
+  assert.equal(own.headers.get("x-content-type-options"), "nosniff");
+  assert.match(own.headers.get("cache-control") || "", /private/);
+  assert.equal((own.headers.get("cache-control") || "").includes("no-store"), false);
+  assert.ok(own.headers.get("etag"));
+  assert.deepEqual(own.body, PNG);
+
+  const other = await bob.client.raw(`/api/users/${alice.user.id}/avatar`);
+  assert.equal(other.status, 200);
+  assert.deepEqual(other.body, PNG);
+
+  const cached = await bob.client.raw(`/api/users/${alice.user.id}/avatar`, { "if-none-match": own.headers.get("etag") || "" });
+  assert.equal(cached.status, 304);
+  assert.equal(cached.body.length, 0);
+
+  const webp = tinyWebp();
+  const replaced = await alice.client.request("/api/me/avatar", {
+    method: "PUT",
+    body: { mime: "image/webp", data: webp.toString("base64") },
+  });
+  assert.equal(replaced.status, 200);
+  const next = await bob.client.raw(`/api/users/${alice.user.id}/avatar`, { "if-none-match": own.headers.get("etag") || "" });
+  assert.equal(next.status, 200);
+  assert.equal(next.headers.get("content-type"), "image/webp");
+  assert.deepEqual(next.body, webp);
+
+  const removed = await alice.client.request("/api/me/avatar", { method: "DELETE" });
+  assert.equal(removed.status, 200);
+  assert.equal(removed.data.avatarUpdatedAt, null);
+  const gone = await bob.client.raw(`/api/users/${alice.user.id}/avatar`);
+  assert.equal(gone.status, 404);
+  const unknown = await bob.client.raw(`/api/users/${"ab".repeat(16)}/avatar`);
+  assert.equal(unknown.status, 404);
+
+  const stranger = new Client();
+  const iceDenied = await stranger.request("/api/ice-servers");
+  assert.equal(iceDenied.status, 401);
+  const ice = await alice.client.request("/api/ice-servers");
+  assert.equal(ice.status, 200);
+  assert.deepEqual(ice.data.iceServers, iceServersFromEnv(""));
+  const previous = process.env.ICE_SERVERS;
+  process.env.ICE_SERVERS = "not-json";
+  const fallback = await alice.client.request("/api/ice-servers");
+  assert.deepEqual(fallback.data.iceServers, iceServersFromEnv(""));
+  process.env.ICE_SERVERS = JSON.stringify([{ urls: "stun:stun.example.com:19302" }]);
+  const custom = await alice.client.request("/api/ice-servers");
+  assert.deepEqual(custom.data.iceServers, [{ urls: "stun:stun.example.com:19302" }]);
+  process.env.ICE_SERVERS = JSON.stringify([{ urls: "http://evil.example" }]);
+  const rejected = await alice.client.request("/api/ice-servers");
+  assert.deepEqual(rejected.data.iceServers, iceServersFromEnv(""));
+  if (previous === undefined) delete process.env.ICE_SERVERS;
+  else process.env.ICE_SERVERS = previous;
+});
+
+test("call signaling stays inside the direct conversation", async () => {
+  const alice = await signup("alicecall", "Alice Call");
+  const bob = await signup("bobcall", "Bob Call");
+  const carol = await signup("carolcall", "Carol Call");
+  const aliceSocket = await alice.client.connect();
+  const bobSocket = await bob.client.connect();
+  const carolSocket = await carol.client.connect();
+  const aliceBob = (
+    await alice.client.request("/api/conversations/direct", { method: "POST", body: { username: "bobcall" } })
+  ).data.conversation as WireConversation;
+  const aliceCarol = (
+    await alice.client.request("/api/conversations/direct", { method: "POST", body: { username: "carolcall" } })
+  ).data.conversation as WireConversation;
+  const carolBob = (
+    await carol.client.request("/api/conversations/direct", { method: "POST", body: { username: "bobcall" } })
+  ).data.conversation as WireConversation;
+  const offerSdp = {
+    type: "offer" as const,
+    sdp: "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n",
+  };
+  const answerSdp = { ...offerSdp, type: "answer" as const };
+
+  let bobOffers = 0;
+  bobSocket.on("call:offer", (payload: { peerId: string }) => {
+    bobOffers += 1;
+    assert.equal(payload.peerId, alice.user.id);
+  });
+  const outsider = await emit<{ ok: boolean; error?: string }>(carolSocket, "call:offer", {
+    conversationId: aliceBob.id,
+    sdp: offerSdp,
+    fromUserId: alice.user.id,
+    peerId: carol.user.id,
+  });
+  assert.equal(outsider.ok, false);
+  assert.equal(outsider.error, "Chat not found");
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(bobOffers, 0);
+
+  const incoming = once<{ callId: string; peerId: string; conversationId: string }>(bobSocket, "call:offer");
+  const ack = await emit<{ ok: boolean; callId: string; peerId: string }>(aliceSocket, "call:offer", {
+    conversationId: aliceBob.id,
+    sdp: offerSdp,
+    fromUserId: carol.user.id,
+    peerId: carol.user.id,
+  });
+  assert.equal(ack.ok, true);
+  assert.equal(ack.peerId, bob.user.id);
+  const offer = await incoming;
+  assert.equal(offer.peerId, alice.user.id);
+  assert.equal(offer.callId, ack.callId);
+  assert.equal(offer.conversationId, aliceBob.id);
+
+  let carolOffers = 0;
+  carolSocket.on("call:offer", () => {
+    carolOffers += 1;
+  });
+  const selfBusy = await emit<{ ok: boolean; error?: string; scope?: string }>(aliceSocket, "call:offer", {
+    conversationId: aliceCarol.id,
+    sdp: offerSdp,
+  });
+  assert.equal(selfBusy.ok, false);
+  assert.equal(selfBusy.error, "busy");
+  assert.equal(selfBusy.scope, "self");
+  const peerBusy = await emit<{ ok: boolean; error?: string; scope?: string }>(carolSocket, "call:offer", {
+    conversationId: carolBob.id,
+    sdp: offerSdp,
+  });
+  assert.equal(peerBusy.ok, false);
+  assert.equal(peerBusy.error, "busy");
+  assert.equal(peerBusy.scope, "peer");
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(carolOffers, 0);
+
+  let bobIce = 0;
+  bobSocket.on("call:ice", () => {
+    bobIce += 1;
+  });
+  carolSocket.emit("call:ice", {
+    conversationId: aliceBob.id,
+    candidate: { candidate: "candidate:from-carol", sdpMid: "0", sdpMLineIndex: 0 },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(bobIce, 0);
+  const iceEvent = once<{ callId: string; candidate: { candidate: string } }>(bobSocket, "call:ice");
+  aliceSocket.emit("call:ice", {
+    conversationId: aliceBob.id,
+    candidate: { candidate: "candidate:1 1 UDP 1 1.2.3.4 9 typ host", sdpMid: "0", sdpMLineIndex: 0 },
+  });
+  const ice = await iceEvent;
+  assert.equal(ice.callId, ack.callId);
+  assert.match(ice.candidate.candidate, /1\.2\.3\.4/);
+
+  const notCallee = await emit<{ ok: boolean }>(carolSocket, "call:answer", {
+    conversationId: aliceBob.id,
+    sdp: answerSdp,
+  });
+  assert.equal(notCallee.ok, false);
+
+  const hangup = once<{ reason: string; outcome: string; callId: string }>(aliceSocket, "call:hangup");
+  const record = once<{ outcome: string; callId: string; durationSec: number }>(aliceSocket, "call:record");
+  const declined = await emit<{ ok: boolean }>(bobSocket, "call:decline", { conversationId: aliceBob.id });
+  assert.equal(declined.ok, true);
+  const ended = await hangup;
+  assert.equal(ended.reason, "decline");
+  assert.equal(ended.outcome, "missed");
+  assert.equal(ended.callId, ack.callId);
+  const logged = await record;
+  assert.equal(logged.outcome, "missed");
+  assert.equal(logged.durationSec, 0);
+  assert.equal(logged.callId, ack.callId);
+
+  const previousRing = process.env.CALL_RING_MS;
+  process.env.CALL_RING_MS = "400";
+  try {
+    const timedOut = once<{ reason: string; outcome: string }>(bobSocket, "call:hangup", 3000);
+    const timedRecord = once<{ outcome: string }>(aliceSocket, "call:record", 3000);
+    const again = await emit<{ ok: boolean }>(aliceSocket, "call:offer", { conversationId: aliceBob.id, sdp: offerSdp });
+    assert.equal(again.ok, true);
+    const timeout = await timedOut;
+    assert.equal(timeout.reason, "timeout");
+    assert.equal(timeout.outcome, "missed");
+    assert.equal((await timedRecord).outcome, "missed");
+  } finally {
+    if (previousRing === undefined) delete process.env.CALL_RING_MS;
+    else process.env.CALL_RING_MS = previousRing;
+  }
+
+  const video = await emit<{ ok: boolean; error?: string }>(aliceSocket, "call:offer", {
+    conversationId: aliceBob.id,
+    sdp: { type: "offer", sdp: `${offerSdp.sdp}m=video 9 UDP/TLS/RTP/SAVPF 96\r\n` },
+  });
+  assert.equal(video.ok, false);
+
+  const group = await alice.client.request("/api/conversations/group", {
+    method: "POST",
+    body: { name: "No Calls", usernames: ["bobcall"] },
+  });
+  assert.equal(group.status, 201);
+  const groupId = (group.data.conversation as WireConversation).id;
+  const groupCall = await emit<{ ok: boolean; error?: string }>(aliceSocket, "call:offer", {
+    conversationId: groupId,
+    sdp: offerSdp,
+  });
+  assert.equal(groupCall.ok, false);
+  assert.match(groupCall.error || "", /direct/);
 });
 
 test("login attempts are rate limited per username", async () => {
